@@ -2,12 +2,12 @@
 
 # =========================================================
 # Ultimate Network Optimizer
-# Version 10.2 - Bug fixes, accurate tuning & cleaned menu
+# Version 10.3 - Added persistent fq VIP profile
 # Author: Parham Pahlevan
 # =========================================================
 
 SCRIPT_NAME="Ultimate Network Optimizer"
-SCRIPT_VERSION="10.2"
+SCRIPT_VERSION="10.3"
 AUTHOR="Parham Pahlevan"
 CONFIG_FILE="/etc/network_optimizer.conf"
 LOG_FILE="/var/log/network_optimizer.log"
@@ -194,6 +194,15 @@ sysctl_unpersist_all() {
     sysctl --system >/dev/null 2>&1
 }
 
+_fq_vip_cleanup_aux() {
+    rm -f "/etc/modules-load.d/${NETOPT_TAG}-fqvip.conf" \
+          "/etc/modprobe.d/${NETOPT_TAG}-fqvip.conf" \
+          "/etc/tmpfiles.d/${NETOPT_TAG}-fqvip.conf"
+    if grep -q "# netopt fq-vip limits" /etc/security/limits.conf 2>/dev/null; then
+        sed -i '/# netopt fq-vip limits/,/# end netopt fq-vip limits/d' /etc/security/limits.conf
+    fi
+}
+
 show_header() {
     clear
     echo -e "${BLUE}${BOLD}====================================================="
@@ -271,7 +280,6 @@ validate_ip() {
         return 1
     fi
     if [[ "$ip" == *:* ]] && [[ "$ip" =~ ^[0-9a-fA-F:]+$ ]]; then
-        # Reject triple colons or more than one "::" compression
         [[ "$ip" == *:::* ]] && return 1
         local stripped="${ip/::/}"
         [[ "$stripped" == *::* ]] && return 1
@@ -703,8 +711,9 @@ install_bbr() {
         return 1
     fi
 
-    # Remove conflicting fq_codel drop-in so alphabetical order doesn't override fq
+    # Remove conflicting qdisc/BBR drop-ins so alphabetical order doesn't override fq
     sysctl_unpersist "fqcodel"
+    sysctl_unpersist "fqvip"
 
     local content
     content=$(cat <<'EOT'
@@ -757,6 +766,8 @@ uninstall_bbr() {
 
     sysctl_unpersist "bbr"
     sysctl_unpersist "fqcodel"
+    sysctl_unpersist "fqvip"
+    _fq_vip_cleanup_aux
 
     local backup
     backup=$(ls -1t /etc/sysctl.conf.backup.* 2>/dev/null | head -n1)
@@ -866,10 +877,8 @@ EOT
 
 self_update() {
     echo -e "${YELLOW}Local version: $SCRIPT_VERSION${NC}"
-    echo -e "${YELLOW}10.2: Fixed root/logging init order, interface detection, UFW/ICMP header${NC}"
-    echo -e "${YELLOW}checks, sysctl.d profile conflicts, RAM-aware TCP/UDP memory tuning,${NC}"
-    echo -e "${YELLOW}CPU optimizer OOM & rc.local fixes, DNS/Netplan/Swap/MTU reliability,${NC}"
-    echo -e "${YELLOW}and cleaned menu (1-33).${NC}"
+    echo -e "${YELLOW}10.3: Added persistent 'fq VIP' profile (BBR + fq_codel + conntrack +${NC}"
+    echo -e "${YELLOW}hashsize + limits.conf + file-max) with full reboot persistence.${NC}"
 }
 
 manage_firewall() {
@@ -1089,7 +1098,6 @@ find_best_mtu() {
                 continue
             fi
             echo "${avg} ms"
-            # Prefer larger MTU unless a smaller MTU is meaningfully faster (>1ms better)
             if [ -z "$best_mtu" ] || awk -v a="$avg" -v b="$best_time" 'BEGIN{exit !(a < b - 1.0)}'; then
                 best_time="$avg"
                 best_mtu="$mtu"
@@ -1163,8 +1171,9 @@ bbr_fq_codel() {
         return 1
     fi
 
-    # Remove conflicting fq drop-in so alphabetical order doesn't conflict
+    # Remove conflicting drop-ins so alphabetical order doesn't conflict
     sysctl_unpersist "bbr"
+    sysctl_unpersist "fqvip"
 
     local total_mb conntrack_max conntrack_hash tcp_mem_vals
     total_mb=$(awk '/^MemTotal:/ {printf "%d", $2/1024; exit}' /proc/meminfo 2>/dev/null)
@@ -1227,6 +1236,105 @@ EOT
     echo -e "${GREEN}BBR+fq_codel profile applied (conntrack=$conntrack_max, tcp_mem=$tcp_mem_vals).${NC}"
     echo -e "${YELLOW}This uses fq_codel (better for mixed/bufferbloat-heavy traffic). For pure${NC}"
     echo -e "${YELLOW}BBR pacing accuracy, use 'Install BBR Optimization' instead (uses fq).${NC}"
+}
+
+# ========== NEW (10.3): fq VIP (Persistent) ==========
+fq_vip() {
+    echo -e "${YELLOW}Applying fq VIP profile (persisted across reboots)...${NC}"
+    print_separator
+
+    modprobe tcp_bbr 2>/dev/null || true
+    if ! sysctl net.ipv4.tcp_available_congestion_control 2>/dev/null | grep -qw bbr; then
+        echo -e "${RED}This kernel doesn't support BBR (tcp_bbr module unavailable). Aborting.${NC}"
+        return 1
+    fi
+
+    modprobe nf_conntrack 2>/dev/null || true
+
+    # Remove conflicting BBR/fq_codel drop-ins so fq VIP takes clean precedence
+    sysctl_unpersist "bbr"
+    sysctl_unpersist "fqcodel"
+
+    # Persist kernel modules so nf_conntrack & tcp_bbr load before sysctl on boot
+    mkdir -p /etc/modules-load.d /etc/modprobe.d /etc/tmpfiles.d
+    cat > "/etc/modules-load.d/${NETOPT_TAG}-fqvip.conf" <<EOT
+# Managed by $SCRIPT_NAME (fq VIP)
+tcp_bbr
+nf_conntrack
+EOT
+
+    # Persist nf_conntrack hashsize (modprobe.d for modular load + tmpfiles.d for built-in/initramfs)
+    cat > "/etc/modprobe.d/${NETOPT_TAG}-fqvip.conf" <<EOT
+# Managed by $SCRIPT_NAME (fq VIP)
+options nf_conntrack hashsize=1012144
+EOT
+    cat > "/etc/tmpfiles.d/${NETOPT_TAG}-fqvip.conf" <<EOT
+# Managed by $SCRIPT_NAME (fq VIP)
+w /sys/module/nf_conntrack/parameters/hashsize - - - - 1012144
+EOT
+
+    # Apply live hashsize & nf_conntrack_expect_max
+    if [ -w /sys/module/nf_conntrack/parameters/hashsize ]; then
+        echo 1012144 > /sys/module/nf_conntrack/parameters/hashsize 2>/dev/null
+    fi
+    if [ -w /proc/sys/net/netfilter/nf_conntrack_expect_max ]; then
+        echo 65535 > /proc/sys/net/netfilter/nf_conntrack_expect_max 2>/dev/null
+    fi
+
+    # Persist all requested sysctl keys via drop-in & apply live
+    local content
+    content=$(cat <<'EOT'
+net.ipv4.tcp_rmem = 4096 87380 134217728
+net.ipv4.tcp_wmem = 4096 65536 134217728
+net.core.default_qdisc = fq_codel
+net.netfilter.nf_conntrack_max = 4048576
+net.netfilter.nf_conntrack_expect_max = 65535
+net.ipv4.ip_local_port_range = 10240 65535
+net.core.somaxconn = 65535
+net.core.rmem_max = 268435456
+net.core.wmem_max = 268435456
+net.ipv4.tcp_congestion_control = bbr
+net.ipv4.tcp_max_syn_backlog = 65535
+net.ipv4.tcp_mem = 2097152 3145728 4194304
+net.ipv4.tcp_slow_start_after_idle = 0
+fs.file-max = 2048576
+EOT
+)
+    sysctl_persist "fqvip" "$content"
+    command -v tc >/dev/null 2>&1 && tc qdisc replace dev "$NETWORK_INTERFACE" root fq_codel 2>/dev/null
+
+    # Persist limits.conf idempotently (no duplicate blocks on re-runs)
+    if grep -q "# netopt soft nofile" /etc/security/limits.conf 2>/dev/null; then
+        sed -i '/# netopt soft nofile/,/root hard nofile 1048576/d' /etc/security/limits.conf
+    fi
+    if grep -q "# netopt fq-vip limits" /etc/security/limits.conf 2>/dev/null; then
+        sed -i '/# netopt fq-vip limits/,/# end netopt fq-vip limits/d' /etc/security/limits.conf
+    fi
+    cat >> /etc/security/limits.conf <<EOT
+# netopt fq-vip limits - added by $SCRIPT_NAME
+* soft nofile 2048576
+* hard nofile 2048576
+root soft nofile 2048576
+root hard nofile 2048576
+# end netopt fq-vip limits
+EOT
+
+    local cc qd ct_max ct_exp ct_hash fmax
+    cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)
+    qd=$(sysctl -n net.core.default_qdisc 2>/dev/null)
+    ct_max=$(sysctl -n net.netfilter.nf_conntrack_max 2>/dev/null)
+    ct_exp=$(cat /proc/sys/net/netfilter/nf_conntrack_expect_max 2>/dev/null)
+    ct_hash=$(cat /sys/module/nf_conntrack/parameters/hashsize 2>/dev/null)
+    fmax=$(sysctl -n fs.file-max 2>/dev/null)
+
+    echo -e "${GREEN}fq VIP applied and persisted across reboots!${NC}"
+    echo -e "${YELLOW}Verified live values:${NC}"
+    echo "  congestion_control      = ${cc:-n/a}"
+    echo "  default_qdisc           = ${qd:-n/a}"
+    echo "  nf_conntrack_max        = ${ct_max:-n/a}"
+    echo "  nf_conntrack_expect_max = ${ct_exp:-n/a}"
+    echo "  nf_conntrack hashsize   = ${ct_hash:-n/a}"
+    echo "  fs.file-max             = ${fmax:-n/a}"
 }
 
 nameserver_fixer() {
@@ -1708,15 +1816,16 @@ EOT
 full_uninstall() {
     echo -e "${RED}${BOLD}=== FULL UNINSTALL ===${NC}"
     echo "This attempts to undo every change this script can make:"
-    echo "  - MTU, DNS, IPv6, BBR/UDP/TCP-noise/TCP-FastOpen/CPU-optimizer sysctl tuning"
+    echo "  - MTU, DNS, IPv6, BBR/fq-VIP/UDP/TCP-noise/TCP-FastOpen/CPU-optimizer sysctl tuning"
     echo "  - HAProxy (full package purge, if installed)"
     echo "  - the GitHub-fixer /etc/hosts entry"
-    echo "  - MTU 1476 @reboot cron job & limits.conf entries"
+    echo "  - MTU 1476 @reboot cron job, modprobe/modules-load/tmpfiles & limits.conf entries"
     echo "  - CPU Optimizer's tc/ethtool/rc.local/irqbalance changes"
     echo "  - this script's own config, log and backup files (optional, asked separately)"
     if ! confirm_action "This cannot be undone. Continue?"; then return; fi
 
     sysctl_unpersist_all
+    _fq_vip_cleanup_aux
     _clean_sysctl_conf_ipv6
     _ipv6_apply 0
 
@@ -2034,8 +2143,9 @@ show_menu() {
         echo "30) Swap Manager (create/resize/remove swap)"
         echo "31) Install Sub Template (3x-ui gotham-batman)"
         echo "32) Set MTU 1476 (persist via @reboot cron)"
-        echo "33) Exit"
-        read -p "Enter your choice [1-33]: " choice
+        echo "33) fq VIP"
+        echo "34) Exit"
+        read -p "Enter your choice [1-34]: " choice
         choice="${choice// /}"
         case $choice in
             1)  install_bbr ;;
@@ -2070,7 +2180,8 @@ show_menu() {
             30) manage_swap ;;
             31) install_sub_template ;;
             32) set_mtu_1476 ;;
-            33) echo -e "${GREEN}Bye!${NC}"; exit 0 ;;
+            33) fq_vip ;;
+            34) echo -e "${GREEN}Bye!${NC}"; exit 0 ;;
             *)  echo -e "${RED}Invalid option!${NC}" ;;
         esac
         read -p "Press [Enter] to continue..."
