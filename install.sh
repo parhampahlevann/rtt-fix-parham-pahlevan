@@ -2,21 +2,15 @@
 
 # =========================================================
 # Ultimate Network Optimizer
-# Version 11.2 - Turbo RAM/CPU/TCP Optimizer + TCPMSS + Full Bugfix
+# Version 11.0 - Full Bugfix, RAM-Aware Tuning & Clean Menu
 # Author: Parham Pahlevan
 # =========================================================
 
 SCRIPT_NAME="Ultimate Network Optimizer"
-SCRIPT_VERSION="11.2"
+SCRIPT_VERSION="11.0"
 AUTHOR="Parham Pahlevan"
 
 CONFIG_FILE="/etc/network_optimizer.conf"
-TCPMSS_CONF="/etc/netopt-tcpmss.conf"
-TCPMSS_SCRIPT="/usr/local/sbin/netopt-tcpmss.sh"
-TCPMSS_SERVICE="/etc/systemd/system/netopt-tcpmss.service"
-TURBO_SCRIPT="/usr/local/sbin/netopt-turbo.sh"
-TURBO_SERVICE="/etc/systemd/system/netopt-turbo.service"
-SYSTEMD_LIMITS_DROPIN="/etc/systemd/system.conf.d/90-netopt-limits.conf"
 LOG_FILE="/var/log/network_optimizer.log"
 SYSCTL_D_DIR="/etc/sysctl.d"
 RESOLVED_D_DIR="/etc/systemd/resolved.conf.d"
@@ -40,6 +34,7 @@ DNS_SERVERS=("1.1.1.1" "1.0.0.1")
 mkdir -p "$(dirname "$LOG_FILE")"
 touch "$LOG_FILE"
 
+# Clean timestamped logger (avoids ANSI garbage & interactive prompt lag)
 log_action() {
     printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$1" >> "$LOG_FILE"
 }
@@ -115,10 +110,6 @@ _get_ram_pages() {
     echo $(( (kb * 1024) / page_size ))
 }
 
-_get_cpu_cores() {
-    nproc 2>/dev/null || grep -c '^processor' /proc/cpuinfo 2>/dev/null || echo 1
-}
-
 _detect_systemd_resolved() {
     command -v resolvectl >/dev/null 2>&1 && systemctl is-active --quiet systemd-resolved 2>/dev/null
 }
@@ -155,6 +146,7 @@ load_config() {
         . "$CONFIG_FILE"
         CURRENT_MTU="${MTU:-$CURRENT_MTU}"
     fi
+    # Always prefer live detected interface
     local live_if
     live_if=$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
     [[ -n "$live_if" ]] && NETWORK_INTERFACE="$live_if"
@@ -164,12 +156,13 @@ load_config() {
 # Ordered, idempotent sysctl.d drop-in helpers
 # Priority order:
 #   90 = swap | 91 = cpu | 92 = tcpmux | 93 = bbr / fqcodel
-#   94 = udp  | 95 = noise | 96 = tfo  | 97 = turbo | 98 = ipv6-disable
+#   94 = udp  | 95 = noise | 96 = tfo  | 98 = ipv6-disable
 # ==============================================================
 sysctl_persist() {
     local prio="$1"
     local slug="$2"
     local content="$3"
+    # Clean any older-priority file for the same slug first
     rm -f "${SYSCTL_D_DIR}/"*"-netopt-${slug}.conf"
     local file="${SYSCTL_D_DIR}/${prio}-netopt-${slug}.conf"
     {
@@ -205,12 +198,10 @@ show_header() {
     detect_distro
     detect_interface
 
-    local kernel_ver cpu_cores cpu_gov ram_info swap_info live_mtu live_qdisc live_cc default_qd tfo_val
-    local live_dns ipv4_addr ipv6_addr ipv6_sys fw_status icmp_status tcpmss_status tz_now active_profiles
+    local kernel_ver ram_info swap_info live_mtu live_qdisc live_cc default_qd tfo_val
+    local live_dns ipv4_addr ipv6_addr ipv6_sys fw_status icmp_status tz_now active_profiles
 
     kernel_ver=$(uname -r)
-    cpu_cores=$(_get_cpu_cores)
-    cpu_gov=$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null || echo "virtual")
     ram_info=$(free -h 2>/dev/null | awk '/^Mem:/ {print $3 " / " $2}')
     swap_info=$(free -h 2>/dev/null | awk '/^Swap:/ {print $3 " / " $2}')
 
@@ -231,28 +222,7 @@ show_header() {
     live_dns=$(_get_live_dns)
     tz_now=$(timedatectl show -p Timezone --value 2>/dev/null || cat /etc/timezone 2>/dev/null || date +%Z)
 
-    # Live TCPMSS Clamping check
-    if command -v iptables >/dev/null 2>&1; then
-        local tcpmss_rule
-        tcpmss_rule=$(iptables -t mangle -S 2>/dev/null | grep -F 'netopt-tcpmss' | head -n1)
-        if [[ -n "$tcpmss_rule" ]]; then
-            if echo "$tcpmss_rule" | grep -q -- '--clamp-mss-to-pmtu'; then
-                tcpmss_status="${GREEN}Auto (PMTU)${NC}"
-            else
-                local mss_num
-                mss_num=$(echo "$tcpmss_rule" | awk '{for(i=1;i<=NF;i++) if($i=="--set-mss"){print $(i+1); exit}}')
-                tcpmss_status="${GREEN}Fixed (${mss_num:-?})${NC}"
-            fi
-        elif iptables -t mangle -S 2>/dev/null | grep -q -- '-j TCPMSS'; then
-            tcpmss_status="${YELLOW}External Rule${NC}"
-        else
-            tcpmss_status="${YELLOW}Disabled${NC}"
-        fi
-    else
-        tcpmss_status="${YELLOW}No iptables${NC}"
-    fi
-
-    # Accurate Firewall check
+    # Accurate Firewall check (fixes UFW "inactive" matching "active")
     if command -v ufw >/dev/null 2>&1; then
         local ufw_st
         ufw_st=$(ufw status 2>/dev/null | awk '/^Status:/ {print $2}')
@@ -273,7 +243,7 @@ show_header() {
         fw_status="${YELLOW}Not Detected${NC}"
     fi
 
-    # Accurate ICMP check
+    # Accurate ICMP check (sysctl + iptables)
     local icmp_sys
     icmp_sys=$(sysctl -n net.ipv4.icmp_echo_ignore_all 2>/dev/null || echo 0)
     if [[ "$icmp_sys" == "1" ]] || iptables -L INPUT -n 2>/dev/null | grep -Eq 'icmp.*(DROP|REJECT)|(DROP|REJECT).*icmp'; then
@@ -282,7 +252,7 @@ show_header() {
         icmp_status="${GREEN}Allowed${NC}"
     fi
 
-    # Accurate IPv6 check
+    # Accurate IPv6 check (all + interface + global address)
     local ipv6_all ipv6_if
     ipv6_all=$(sysctl -n net.ipv6.conf.all.disable_ipv6 2>/dev/null || echo "1")
     ipv6_if="0"
@@ -309,14 +279,14 @@ show_header() {
     echo -e "${CYAN}${BOLD}    ${SCRIPT_NAME} v${SCRIPT_VERSION} - ${AUTHOR}${NC}"
     echo -e "${BLUE}${BOLD}============================================================${NC}"
     echo -e "${YELLOW}OS / Kernel  :${NC} ${BOLD}${DISTRO} ${DISTRO_VERSION}${NC}  |  Kernel: ${BOLD}${kernel_ver}${NC}"
-    echo -e "${YELLOW}CPU / RAM    :${NC} ${BOLD}${cpu_cores} Core (${cpu_gov})${NC}  |  RAM: ${BOLD}${ram_info:-?}${NC}  |  Swap: ${BOLD}${swap_info:-?}${NC}"
-    echo -e "${YELLOW}Interface    :${NC} ${BOLD}${NETWORK_INTERFACE:-Not found}${NC} (${ipv4_addr:-no IPv4})  |  TZ: ${BOLD}${tz_now}${NC}"
+    echo -e "${YELLOW}RAM / Swap   :${NC} ${BOLD}${ram_info:-?}${NC}  |  Swap: ${BOLD}${swap_info:-?}${NC}  |  TZ: ${BOLD}${tz_now}${NC}"
+    echo -e "${YELLOW}Interface    :${NC} ${BOLD}${NETWORK_INTERFACE:-Not found}${NC} (${ipv4_addr:-no IPv4})"
     echo -e "${YELLOW}MTU / Qdisc  :${NC} MTU=${BOLD}${live_mtu}${NC}  |  Live Qdisc=${BOLD}${live_qdisc:-?}${NC} (Default: ${default_qd})"
 
     if [[ "$live_cc" == "bbr" ]]; then
-        echo -e "${YELLOW}TCP Stack    :${NC} CC=${GREEN}${BOLD}bbr${NC}  |  TFO=${BOLD}${tfo_val}${NC}  |  TCPMSS: ${tcpmss_status}"
+        echo -e "${YELLOW}TCP Stack    :${NC} CC=${GREEN}${BOLD}bbr${NC}  |  TFO=${BOLD}${tfo_val}${NC}"
     else
-        echo -e "${YELLOW}TCP Stack    :${NC} CC=${RED}${BOLD}${live_cc}${NC}  |  TFO=${BOLD}${tfo_val}${NC}  |  TCPMSS: ${tcpmss_status}"
+        echo -e "${YELLOW}TCP Stack    :${NC} CC=${RED}${BOLD}${live_cc}${NC}  |  TFO=${BOLD}${tfo_val}${NC}"
     fi
 
     echo -e "${YELLOW}Live DNS     :${NC} ${BOLD}${live_dns}${NC}"
@@ -339,6 +309,7 @@ show_header() {
 # ==============================================================
 validate_ip() {
     local ip="$1"
+    # Strict IPv4 check (0-255 per octet)
     if [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
         local IFS='.'
         local -a octets=($ip)
@@ -347,7 +318,9 @@ validate_ip() {
         done
         return 0
     fi
+    # IPv6 validation
     if [[ "$ip" =~ ^([0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4}$ ]] || [[ "$ip" == "::" ]] || [[ "$ip" == "::1" ]]; then
+        # Reject more than one '::'
         local stripped="${ip//::/}"
         if (( (${#ip} - ${#stripped}) <= 2 )); then
             return 0
@@ -407,6 +380,7 @@ install_bbr() {
         return 1
     fi
 
+    # Remove conflicting fq_codel profile
     sysctl_unpersist "fqcodel"
 
     local ram_mb max_buf somax syn_bl netdev_bl tw_buckets
@@ -473,6 +447,7 @@ bbr_fq_codel() {
         return 1
     fi
 
+    # Remove conflicting plain-BBR profile
     sysctl_unpersist "bbr"
 
     local ram_mb pages max_buf ct_max ct_hash somax
@@ -531,7 +506,7 @@ EOT
 }
 
 # ==============================================================
-# 3) Uninstall BBR
+# 3) Uninstall BBR (Cleans both BBR & BBR+fq_codel)
 # ==============================================================
 uninstall_bbr() {
     echo -e "\n${YELLOW}Uninstalling BBR profiles and restoring cubic...${NC}"
@@ -733,7 +708,7 @@ EOT
 }
 
 # ==============================================================
-# 8) CPU & Network Optimizer Suite
+# 8) CPU & Network Optimizer (Fixed: No artificial delay, no OOM buffers, systemd persistence)
 # ==============================================================
 cpu_optimizer() {
     _cpu_install_prereqs() {
@@ -938,322 +913,7 @@ EOT
 }
 
 # ==============================================================
-# 9) NEW: Turbo RAM + CPU + TCP Optimizer (Max Speed, Low Ping, Zero-Loss)
-# ==============================================================
-_turbo_remove() {
-    sysctl_unpersist "turbo"
-    systemctl disable --now netopt-turbo.service 2>/dev/null || true
-    rm -f "$TURBO_SERVICE" "$TURBO_SCRIPT" "$SYSTEMD_LIMITS_DROPIN"
-    sed -i '/# netopt turbo limits - start/,/# netopt turbo limits - end/d' /etc/security/limits.conf 2>/dev/null || true
-
-    if [[ -n "$NETWORK_INTERFACE" ]]; then
-        local q
-        for q in /sys/class/net/"$NETWORK_INTERFACE"/queues/rx-*/rps_cpus; do
-            [[ -w "$q" ]] && echo 0 > "$q" 2>/dev/null || true
-        done
-        for q in /sys/class/net/"$NETWORK_INTERFACE"/queues/rx-*/rps_flow_cnt; do
-            [[ -w "$q" ]] && echo 0 > "$q" 2>/dev/null || true
-        done
-        ip link set dev "$NETWORK_INTERFACE" txqueuelen 1000 2>/dev/null || true
-    fi
-    systemctl daemon-reload 2>/dev/null || true
-    sysctl --system >/dev/null 2>&1 || true
-    log_action "Turbo RAM+CPU+TCP profile removed"
-}
-
-_turbo_apply() {
-    echo -e "\n${YELLOW}Applying Turbo RAM + CPU + TCP Optimizer (Max Speed, Zero-Loss, Low Ping)...${NC}"
-    print_separator
-
-    local ram_mb pages cpus cc="cubic"
-    ram_mb=$(_get_ram_mb)
-    pages=$(_get_ram_pages)
-    cpus=$(_get_cpu_cores)
-
-    modprobe tcp_bbr 2>/dev/null || true
-    modprobe sch_fq 2>/dev/null || true
-    modprobe nf_conntrack 2>/dev/null || true
-    sysctl net.ipv4.tcp_available_congestion_control 2>/dev/null | grep -qw bbr && cc="bbr"
-
-    # Remove overlapping lower-priority base profiles so values stay unified
-    sysctl_unpersist "bbr"
-    sysctl_unpersist "fqcodel"
-    sysctl_unpersist "cpu"
-
-    local min_free max_buf def_buf somax syn_bl netdev_bl tw_buckets ct_max ct_hash busy_us=0 txq=2500
-    if (( ram_mb <= 1536 )); then
-        min_free=32768; max_buf=16777216; def_buf=262144
-        somax=32768; syn_bl=16384; netdev_bl=16384; tw_buckets=131072
-        ct_max=131072; ct_hash=32768; txq=2500
-    elif (( ram_mb <= 4096 )); then
-        min_free=65536; max_buf=33554432; def_buf=524288
-        somax=65535; syn_bl=32768; netdev_bl=65535; tw_buckets=262144
-        ct_max=262144; ct_hash=65536; txq=4096
-    else
-        min_free=131072; max_buf=67108864; def_buf=1048576
-        somax=65535; syn_bl=65535; netdev_bl=250000; tw_buckets=524288
-        ct_max=524288; ct_hash=131072; txq=4096
-    fi
-
-    # Enable low-latency busy polling only on multi-core servers
-    if (( cpus >= 2 )); then
-        busy_us=50
-    fi
-
-    local t_min=$(( pages * 10 / 100 ))
-    local t_pr=$(( pages * 18 / 100 ))
-    local t_max=$(( pages * 25 / 100 ))
-
-    if [ -w /sys/module/nf_conntrack/parameters/hashsize ]; then
-        echo "$ct_hash" > /sys/module/nf_conntrack/parameters/hashsize 2>/dev/null || true
-    fi
-
-    local ct_block=""
-    if [[ -e /proc/sys/net/netfilter/nf_conntrack_max ]]; then
-        ct_block="net.netfilter.nf_conntrack_max = ${ct_max}
-net.netfilter.nf_conntrack_tcp_timeout_established = 1800
-net.netfilter.nf_conntrack_tcp_timeout_time_wait = 30
-net.netfilter.nf_conntrack_tcp_timeout_fin_wait = 30"
-    fi
-
-    local content
-    content=$(cat <<EOT
-# --- RAM & Virtual Memory (Zero-Stall / Atomic sk_buff Safety) ---
-vm.swappiness = 1
-vm.dirty_background_ratio = 3
-vm.dirty_ratio = 10
-vm.vfs_cache_pressure = 50
-vm.min_free_kbytes = ${min_free}
-vm.zone_reclaim_mode = 0
-
-# --- File Descriptors & System Capacity ---
-fs.file-max = 2097152
-fs.nr_open = 2097152
-fs.inotify.max_user_instances = 8192
-fs.inotify.max_user_watches = 524288
-
-# --- CPU / SoftIRQ / NIC Queue Processing ---
-net.core.netdev_max_backlog = ${netdev_bl}
-net.core.netdev_budget = 600
-net.core.netdev_budget_usecs = 8000
-net.core.dev_weight = 64
-net.core.busy_read = ${busy_us}
-net.core.busy_poll = ${busy_us}
-net.core.somaxconn = ${somax}
-net.core.optmem_max = 65536
-net.core.rmem_default = ${def_buf}
-net.core.wmem_default = ${def_buf}
-net.core.rmem_max = ${max_buf}
-net.core.wmem_max = ${max_buf}
-
-# --- TCP Ultra-Throughput, Low-Ping & Zero-Loss Stack ---
-net.ipv4.ip_forward = 1
-net.ipv4.tcp_congestion_control = ${cc}
-net.core.default_qdisc = fq
-net.ipv4.tcp_rmem = 4096 131072 ${max_buf}
-net.ipv4.tcp_wmem = 4096 65536 ${max_buf}
-net.ipv4.tcp_mem = ${t_min} ${t_pr} ${t_max}
-net.ipv4.tcp_notsent_lowat = 16384
-net.ipv4.tcp_autocorking = 0
-net.ipv4.tcp_slow_start_after_idle = 0
-net.ipv4.tcp_fastopen = 3
-net.ipv4.tcp_window_scaling = 1
-net.ipv4.tcp_timestamps = 1
-net.ipv4.tcp_moderate_rcvbuf = 1
-net.ipv4.tcp_ecn = 2
-net.ipv4.tcp_mtu_probing = 1
-net.ipv4.tcp_base_mss = 1024
-net.ipv4.tcp_sack = 1
-net.ipv4.tcp_dsack = 1
-net.ipv4.tcp_recovery = 1
-net.ipv4.tcp_frto = 2
-net.ipv4.tcp_early_retrans = 3
-net.ipv4.tcp_thin_linear_timeouts = 1
-net.ipv4.tcp_reordering = 8
-net.ipv4.tcp_max_reordering = 300
-net.ipv4.tcp_no_metrics_save = 1
-net.ipv4.ip_local_port_range = 10240 65535
-net.ipv4.tcp_max_syn_backlog = ${syn_bl}
-net.ipv4.tcp_max_tw_buckets = ${tw_buckets}
-net.ipv4.tcp_max_orphans = 65536
-net.ipv4.tcp_syncookies = 1
-net.ipv4.tcp_tw_reuse = 1
-net.ipv4.tcp_fin_timeout = 15
-net.ipv4.tcp_keepalive_time = 120
-net.ipv4.tcp_keepalive_intvl = 15
-net.ipv4.tcp_keepalive_probes = 5
-net.ipv4.tcp_retries2 = 10
-net.ipv4.tcp_syn_retries = 5
-net.ipv4.tcp_synack_retries = 4
-net.ipv4.tcp_orphan_retries = 2
-${ct_block}
-EOT
-)
-    sysctl_persist "97" "turbo" "$content"
-
-    # System-wide FD limits (PAM + systemd services)
-    if ! grep -q "# netopt turbo limits - start" /etc/security/limits.conf 2>/dev/null; then
-        cat >> /etc/security/limits.conf <<'EOT'
-# netopt turbo limits - start
-* soft nofile 1048576
-* hard nofile 1048576
-root soft nofile 1048576
-root hard nofile 1048576
-# netopt turbo limits - end
-EOT
-    fi
-    mkdir -p /etc/systemd/system.conf.d
-    cat > "$SYSTEMD_LIMITS_DROPIN" <<'EOT'
-[Manager]
-DefaultLimitNOFILE=1048576
-EOT
-
-    # Hardware/NIC/CPU persistent runtime tuner (Governor + RPS/RFS + Ring Buffers + Offloads + fq)
-    mkdir -p /usr/local/sbin
-    cat > "$TURBO_SCRIPT" <<EOF
-#!/bin/bash
-set -u
-
-IF="${NETWORK_INTERFACE}"
-TXQ="${txq}"
-
-# 1. CPU Performance Governor (eliminates frequency-ramp ping spikes)
-for gov in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do
-    [[ -w "\$gov" ]] && echo performance > "\$gov" 2>/dev/null || true
-done
-
-[[ -n "\$IF" && -d "/sys/class/net/\$IF" ]] || exit 0
-
-# 2. Live fq qdisc & txqueuelen
-tc qdisc replace dev "\$IF" root fq 2>/dev/null || true
-ip link set dev "\$IF" txqueuelen "\$TXQ" 2>/dev/null || true
-
-# 3. NIC Offloads & Maximum RX/TX Ring Buffers
-if command -v ethtool >/dev/null 2>&1; then
-    ethtool -K "\$IF" gro on gso on tso on rx on tx on 2>/dev/null || true
-    max_rx=\$(ethtool -g "\$IF" 2>/dev/null | awk '/Pre-set maximums:/{f=1; next} f && /^RX:/{print \$2; exit}')
-    max_tx=\$(ethtool -g "\$IF" 2>/dev/null | awk '/Pre-set maximums:/{f=1; next} f && /^TX:/{print \$2; exit}')
-    [[ "\$max_rx" =~ ^[0-9]+\$ && "\$max_rx" -gt 0 ]] && ethtool -G "\$IF" rx "\$max_rx" 2>/dev/null || true
-    [[ "\$max_tx" =~ ^[0-9]+\$ && "\$max_tx" -gt 0 ]] && ethtool -G "\$IF" tx "\$max_tx" 2>/dev/null || true
-fi
-
-# 4. Multi-Core RPS / RFS (spreads packet processing across all CPU cores)
-cpus=\$(nproc 2>/dev/null || echo 1)
-if (( cpus > 1 )); then
-    build_mask() {
-        local n="\$1" mask="" rem
-        while (( n > 0 )); do
-            if (( n >= 32 )); then
-                mask="\${mask:+\${mask},}ffffffff"
-                n=\$(( n - 32 ))
-            else
-                rem=\$(( (1 << n) - 1 ))
-                mask="\$(printf '%x' "\$rem")\${mask:+,\${mask}}"
-                n=0
-            fi
-        done
-        echo "\${mask:-1}"
-    }
-    rps_mask=\$(build_mask "\$cpus")
-    total_flows=32768
-    [[ -w /proc/sys/net/core/rps_sock_flow_entries ]] && echo "\$total_flows" > /proc/sys/net/core/rps_sock_flow_entries 2>/dev/null || true
-
-    rx_count=0
-    for q in /sys/class/net/"\$IF"/queues/rx-*; do
-        [[ -d "\$q" ]] && ((rx_count++))
-    done
-    (( rx_count > 0 )) || rx_count=1
-    per_q=\$(( total_flows / rx_count ))
-
-    for q in /sys/class/net/"\$IF"/queues/rx-*; do
-        [[ -w "\$q/rps_cpus" ]] && echo "\$rps_mask" > "\$q/rps_cpus" 2>/dev/null || true
-        [[ -w "\$q/rps_flow_cnt" ]] && echo "\$per_q" > "\$q/rps_flow_cnt" 2>/dev/null || true
-    done
-fi
-EOF
-    chmod +x "$TURBO_SCRIPT"
-
-    cat > "$TURBO_SERVICE" <<EOF
-[Unit]
-Description=Ultimate Network Optimizer Turbo RAM/CPU/TCP Runtime Tuning
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=oneshot
-RemainAfterExit=yes
-ExecStart=${TURBO_SCRIPT}
-
-[Install]
-WantedBy=multi-user.target
-EOF
-
-    systemctl daemon-reload
-    systemctl enable --now netopt-turbo.service >/dev/null 2>&1 || "$TURBO_SCRIPT"
-
-    if command -v irqbalance >/dev/null 2>&1; then
-        systemctl enable --now irqbalance >/dev/null 2>&1 || true
-    fi
-
-    echo -e "${GREEN}${BOLD}Turbo RAM + CPU + TCP Optimizer applied & persisted!${NC}"
-    _turbo_verify
-}
-
-_turbo_verify() {
-    echo -e "\n${CYAN}${BOLD}--- Live Verification ---${NC}"
-    local cc qd lowat cork swap_v min_f rps_v gov_v ring_rx
-    cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)
-    qd=$(tc qdisc show dev "$NETWORK_INTERFACE" 2>/dev/null | awk 'NR==1 {print $2}')
-    lowat=$(sysctl -n net.ipv4.tcp_notsent_lowat 2>/dev/null)
-    cork=$(sysctl -n net.ipv4.tcp_autocorking 2>/dev/null)
-    swap_v=$(sysctl -n vm.swappiness 2>/dev/null)
-    min_f=$(sysctl -n vm.min_free_kbytes 2>/dev/null)
-    gov_v=$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null || echo "virtualized/N/A")
-    rps_v=$(cat "/sys/class/net/${NETWORK_INTERFACE}/queues/rx-0/rps_cpus" 2>/dev/null || echo "N/A")
-    ring_rx=$(command -v ethtool >/dev/null 2>&1 && ethtool -g "$NETWORK_INTERFACE" 2>/dev/null | awk '/Current hardware settings:/{f=1; next} f && /^RX:/{print $2; exit}' || echo "N/A")
-
-    echo -e "  TCP Stack  : CC=${GREEN}${cc}${NC} | Live Qdisc=${GREEN}${qd:-?}${NC} | notsent_lowat=${BOLD}${lowat}${NC} | autocorking=${BOLD}${cork}${NC}"
-    echo -e "  RAM Tuning : swappiness=${BOLD}${swap_v}${NC} | min_free_kbytes=${BOLD}${min_f}${NC} | max_buf=${BOLD}$(( $(sysctl -n net.core.rmem_max 2>/dev/null || echo 0) / 1048576 ))MB${NC}"
-    echo -e "  CPU / NIC  : Cores=${BOLD}$(_get_cpu_cores)${NC} | Governor=${BOLD}${gov_v}${NC} | RPS Mask=${BOLD}${rps_v}${NC} | RX Ring=${BOLD}${ring_rx:-N/A}${NC}"
-    echo -e "  Systemd    : netopt-turbo.service = ${GREEN}$(systemctl is-active netopt-turbo.service 2>/dev/null || echo inactive)${NC}"
-}
-
-turbo_ram_cpu_tcp() {
-    while true; do
-        clear
-        echo -e "${BLUE}============================================================${NC}"
-        echo -e "${GREEN}${BOLD}   Turbo RAM + CPU + TCP Optimizer (Zero-Loss & Low-Ping)${NC}"
-        echo -e "${BLUE}============================================================${NC}"
-        echo -e "${YELLOW}Hardware:${NC} $(_get_cpu_cores) CPU Core(s) | $(_get_ram_mb) MB RAM | NIC: ${NETWORK_INTERFACE:-?}"
-        if [[ -f "${SYSCTL_D_DIR}/97-netopt-turbo.conf" ]]; then
-            echo -e "${YELLOW}Status  :${NC} ${GREEN}ACTIVE (Persisted)${NC}"
-        else
-            echo -e "${YELLOW}Status  :${NC} ${YELLOW}Not Applied${NC}"
-        fi
-        print_separator
-        echo "1) Apply Turbo RAM + CPU + TCP Profile (Recommended)"
-        echo "2) Verify Live RAM / CPU / TCP / NIC Metrics"
-        echo "3) Remove Turbo Profile & Restore Defaults"
-        echo "4) Back to Main Menu"
-        print_separator
-
-        read -r -p "Choose an option [1-4]: " t_choice
-        case "$t_choice" in
-            1) _turbo_apply; read -r -p "Press [Enter] to continue..." ;;
-            2) _turbo_verify; read -r -p "Press [Enter] to continue..." ;;
-            3)
-                _turbo_remove
-                echo -e "${GREEN}Turbo profile removed.${NC}"
-                read -r -p "Press [Enter] to continue..."
-                ;;
-            4) return 0 ;;
-            *) echo -e "${RED}Invalid option.${NC}"; sleep 1 ;;
-        esac
-    done
-}
-
-# ==============================================================
-# 10) Configure Custom MTU (Safe Netplan / NM / Interfaces)
+# 9) Configure Custom MTU (Safe Netplan / NM / Interfaces)
 # ==============================================================
 configure_mtu() {
     local new_mtu="$1"
@@ -1278,10 +938,12 @@ configure_mtu() {
         return 1
     fi
 
+    # Clear any old cron/systemd MTU overrides for this interface
     _remove_mtu_cron_and_service "$NETWORK_INTERFACE"
 
     local config_applied=false
 
+    # 1. Netplan (safe block-scoped update + validation)
     if [[ -d /etc/netplan ]] && command -v netplan >/dev/null 2>&1; then
         local f
         f=$(grep -rl "$NETWORK_INTERFACE:" /etc/netplan/*.yaml 2>/dev/null | head -n1)
@@ -1326,6 +988,7 @@ configure_mtu() {
         fi
     fi
 
+    # 2. NetworkManager (fixed nmcli query)
     if [[ "$config_applied" == false ]] && command -v nmcli >/dev/null 2>&1 && systemctl is-active --quiet NetworkManager 2>/dev/null; then
         local con_name
         con_name=$(nmcli -g GENERAL.CONNECTION dev show "$NETWORK_INTERFACE" 2>/dev/null | head -n1)
@@ -1337,6 +1000,7 @@ configure_mtu() {
         fi
     fi
 
+    # 3. /etc/network/interfaces (block-scoped)
     if [[ "$config_applied" == false && -f /etc/network/interfaces ]]; then
         if grep -qE "^[[:space:]]*iface[[:space:]]+${NETWORK_INTERFACE}[[:space:]]+inet" /etc/network/interfaces; then
             local bak="/etc/network/interfaces.netopt.bak"
@@ -1368,7 +1032,7 @@ configure_mtu() {
 }
 
 # ==============================================================
-# 11) Find Best Path MTU (Binary PMTU Discovery)
+# 10) Find Best Path MTU (Binary PMTU Discovery)
 # ==============================================================
 find_best_mtu() {
     echo -e "\n${YELLOW}Discovering Maximum Non-Fragmented Path MTU (1280 - 1500)...${NC}"
@@ -1401,13 +1065,13 @@ find_best_mtu() {
 
     print_separator
     echo -e "${GREEN}${BOLD}Maximum Working Path MTU to ${target}: ${best} bytes${NC} (avg RTT: ${best_rtt:-?} ms)"
-    echo -e "${YELLOW}Tip: Recommended IPv4 TCPMSS for this MTU is $((best - 40)) (or 1240 for nested tunnels).${NC}"
+    echo -e "${YELLOW}Tip: For tunnels (GRE/WireGuard/VXLAN), subtract tunnel header overhead (e.g. 24-60 bytes).${NC}"
     read -r -p "Apply MTU $best to $NETWORK_INTERFACE now? (y/n): " ans
     [[ "$ans" =~ ^[Yy]$ ]] && configure_mtu "$best"
 }
 
 # ==============================================================
-# 12) Ping MTU Size Test
+# 11) Ping MTU Size Test
 # ==============================================================
 ping_mtu() {
     read -r -p "Enter MTU size to test (e.g., 1420, 1476, 1500): " test_mtu
@@ -1423,7 +1087,7 @@ ping_mtu() {
 }
 
 # ==============================================================
-# 13) Hetzner MTU Fixer (Reset MTU to 1500)
+# 12) Hetzner MTU Fixer (Reset MTU to 1500)
 # ==============================================================
 hetzner_mtu_fixer() {
     local target_if="eth0"
@@ -1457,7 +1121,7 @@ hetzner_mtu_fixer() {
 }
 
 # ==============================================================
-# 14) Set MTU 1476 (Persisted via @reboot Cron or Systemd fallback)
+# 13) Set MTU 1476 (Persisted via @reboot Cron or Systemd fallback)
 # ==============================================================
 set_mtu_1476() {
     local target_if="eth0"
@@ -1511,232 +1175,7 @@ EOF
 }
 
 # ==============================================================
-# 15) TCPMSS Clamping (1240 / Auto PMTU / Custom, Systemd-Persisted)
-# ==============================================================
-_tcpmss_install_runner() {
-    mkdir -p /usr/local/sbin
-    cat > "$TCPMSS_SCRIPT" <<'EOF'
-#!/bin/bash
-set -u
-
-CONF="/etc/netopt-tcpmss.conf"
-TAG="netopt-tcpmss"
-
-clear_chain() {
-    local bin="$1" chain="$2"
-    command -v "$bin" >/dev/null 2>&1 || return 0
-    local nums n
-    nums=$("$bin" -t mangle -L "$chain" --line-numbers -n 2>/dev/null | awk -v t="$TAG" '$0 ~ t {print $1}' | sort -rn)
-    for n in $nums; do
-        "$bin" -t mangle -D "$chain" "$n" 2>/dev/null || true
-    done
-}
-
-stop_rules() {
-    clear_chain iptables FORWARD
-    clear_chain iptables OUTPUT
-    clear_chain ip6tables FORWARD
-    clear_chain ip6tables OUTPUT
-}
-
-start_rules() {
-    stop_rules
-    [[ -f "$CONF" ]] || exit 0
-    # shellcheck disable=SC1090
-    . "$CONF"
-
-    modprobe xt_TCPMSS 2>/dev/null || true
-
-    local -a if_arg=()
-    [[ -n "${IFACE:-}" ]] && if_arg=(-o "$IFACE")
-
-    if [[ "${MODE:-}" == "pmtu" ]]; then
-        iptables -t mangle -I FORWARD 1 "${if_arg[@]}" -p tcp --tcp-flags SYN,RST SYN \
-            -m comment --comment "$TAG" -j TCPMSS --clamp-mss-to-pmtu
-        iptables -t mangle -I OUTPUT 1 "${if_arg[@]}" -p tcp --tcp-flags SYN,RST SYN \
-            -m comment --comment "$TAG" -j TCPMSS --clamp-mss-to-pmtu
-
-        if command -v ip6tables >/dev/null 2>&1; then
-            ip6tables -t mangle -I FORWARD 1 "${if_arg[@]}" -p tcp --tcp-flags SYN,RST SYN \
-                -m comment --comment "$TAG" -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true
-            ip6tables -t mangle -I OUTPUT 1 "${if_arg[@]}" -p tcp --tcp-flags SYN,RST SYN \
-                -m comment --comment "$TAG" -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true
-        fi
-    elif [[ "${MODE:-}" == "fixed" && -n "${MSS_V4:-}" ]]; then
-        iptables -t mangle -I FORWARD 1 "${if_arg[@]}" -p tcp --tcp-flags SYN,RST SYN \
-            -m comment --comment "$TAG" -j TCPMSS --set-mss "$MSS_V4"
-        iptables -t mangle -I OUTPUT 1 "${if_arg[@]}" -p tcp --tcp-flags SYN,RST SYN \
-            -m comment --comment "$TAG" -j TCPMSS --set-mss "$MSS_V4"
-
-        if command -v ip6tables >/dev/null 2>&1 && [[ -n "${MSS_V6:-}" ]]; then
-            ip6tables -t mangle -I FORWARD 1 "${if_arg[@]}" -p tcp --tcp-flags SYN,RST SYN \
-                -m comment --comment "$TAG" -j TCPMSS --set-mss "$MSS_V6" 2>/dev/null || true
-            ip6tables -t mangle -I OUTPUT 1 "${if_arg[@]}" -p tcp --tcp-flags SYN,RST SYN \
-                -m comment --comment "$TAG" -j TCPMSS --set-mss "$MSS_V6" 2>/dev/null || true
-        fi
-    fi
-}
-
-case "${1:-start}" in
-    start|restart) start_rules ;;
-    stop) stop_rules ;;
-    *) echo "Usage: $0 {start|stop|restart}"; exit 1 ;;
-esac
-EOF
-    chmod +x "$TCPMSS_SCRIPT"
-
-    cat > "$TCPMSS_SERVICE" <<EOF
-[Unit]
-Description=Ultimate Network Optimizer Persistent TCPMSS Clamping
-After=network-online.target ufw.service netfilter-persistent.service firewalld.service
-Wants=network-online.target
-
-[Service]
-Type=oneshot
-RemainAfterExit=yes
-ExecStart=${TCPMSS_SCRIPT} start
-ExecStop=${TCPMSS_SCRIPT} stop
-
-[Install]
-WantedBy=multi-user.target
-EOF
-    systemctl daemon-reload
-}
-
-_tcpmss_apply() {
-    local mode="$1"
-    local mss_v4="${2:-}"
-    local iface="${3:-}"
-
-    if ! command -v iptables >/dev/null 2>&1; then
-        echo -e "${RED}iptables is not installed! Install it first (e.g. apt-get install -y iptables).${NC}"
-        return 1
-    fi
-
-    local mss_v6=""
-    if [[ "$mode" == "fixed" ]]; then
-        mss_v6=$(( mss_v4 - 20 ))
-        (( mss_v6 < 536 )) && mss_v6=536
-    fi
-
-    cat > "$TCPMSS_CONF" <<EOF
-MODE="${mode}"
-MSS_V4="${mss_v4}"
-MSS_V6="${mss_v6}"
-IFACE="${iface}"
-EOF
-
-    _tcpmss_install_runner
-    if systemctl enable netopt-tcpmss.service >/dev/null 2>&1 && systemctl restart netopt-tcpmss.service; then
-        local scope="${iface:-All Interfaces}"
-        if [[ "$mode" == "pmtu" ]]; then
-            echo -e "${GREEN}TCPMSS Clamping enabled: Auto PMTU (--clamp-mss-to-pmtu) | Scope: ${scope}${NC}"
-        else
-            echo -e "${GREEN}TCPMSS Clamping enabled: Fixed IPv4=${mss_v4} / IPv6=${mss_v6} | Scope: ${scope}${NC}"
-        fi
-        echo -e "${GREEN}Persisted via systemd (netopt-tcpmss.service) across reboots.${NC}"
-        log_action "TCPMSS applied: mode=${mode} mss_v4=${mss_v4} mss_v6=${mss_v6} iface=${scope}"
-    else
-        echo -e "${RED}Failed to apply TCPMSS rules. Check: journalctl -u netopt-tcpmss.service${NC}"
-        return 1
-    fi
-}
-
-_tcpmss_remove_all() {
-    if [[ -x "$TCPMSS_SCRIPT" ]]; then
-        "$TCPMSS_SCRIPT" stop 2>/dev/null || true
-    elif command -v iptables >/dev/null 2>&1; then
-        local ch n
-        for ch in FORWARD OUTPUT; do
-            for n in $(iptables -t mangle -L "$ch" --line-numbers -n 2>/dev/null | awk '/netopt-tcpmss/ {print $1}' | sort -rn); do
-                iptables -t mangle -D "$ch" "$n" 2>/dev/null || true
-            done
-            if command -v ip6tables >/dev/null 2>&1; then
-                for n in $(ip6tables -t mangle -L "$ch" --line-numbers -n 2>/dev/null | awk '/netopt-tcpmss/ {print $1}' | sort -rn); do
-                    ip6tables -t mangle -D "$ch" "$n" 2>/dev/null || true
-                done
-            fi
-        done
-    fi
-    systemctl disable --now netopt-tcpmss.service 2>/dev/null || true
-    rm -f "$TCPMSS_SERVICE" "$TCPMSS_SCRIPT" "$TCPMSS_CONF"
-    systemctl daemon-reload 2>/dev/null || true
-    log_action "TCPMSS clamping removed"
-}
-
-manage_tcpmss() {
-    while true; do
-        clear
-        local live_mtu_now recommended_pmtu_mss
-        live_mtu_now=$(cat "/sys/class/net/${NETWORK_INTERFACE}/mtu" 2>/dev/null || echo 1500)
-        recommended_pmtu_mss=$(( live_mtu_now - 40 ))
-
-        echo -e "${BLUE}============================================================${NC}"
-        echo -e "${GREEN}${BOLD}     TCPMSS Clamping Manager (Persistent via Systemd)${NC}"
-        echo -e "${BLUE}============================================================${NC}"
-        echo -e "${YELLOW}Interface:${NC} ${NETWORK_INTERFACE:-?} (MTU=${live_mtu_now} -> direct IPv4 MSS=${recommended_pmtu_mss})"
-        if [[ -f "$TCPMSS_CONF" ]]; then
-            # shellcheck disable=SC1090
-            . "$TCPMSS_CONF"
-            echo -e "${YELLOW}Saved Config:${NC} MODE=${GREEN}${MODE:-none}${NC} | MSS_V4=${MSS_V4:-auto} | MSS_V6=${MSS_V6:-auto} | Scope=${IFACE:-All Interfaces}"
-        else
-            echo -e "${YELLOW}Saved Config:${NC} ${YELLOW}Not Configured${NC}"
-        fi
-        print_separator
-        echo "1) Set Fixed MSS = 1240 (Recommended for Tunnels / GRE / VXLAN / Anti-DPI)"
-        echo "2) Auto Clamp to Path MTU (--clamp-mss-to-pmtu, adjusts to each interface MTU)"
-        echo "3) Set Custom Fixed MSS Value (536 - 1460)"
-        echo "4) Show Live TCPMSS Rules & Hit Counters"
-        echo "5) Disable & Remove TCPMSS Clamping"
-        echo "6) Back to Main Menu"
-        print_separator
-
-        read -r -p "Choose an option [1-6]: " tc_choice
-        case "$tc_choice" in
-            1)
-                read -r -p "Scope - press Enter for ALL interfaces (recommended) or type interface name (e.g. $NETWORK_INTERFACE): " sc_if
-                _tcpmss_apply "fixed" "1240" "$sc_if"
-                read -r -p "Press [Enter] to continue..."
-                ;;
-            2)
-                read -r -p "Scope - press Enter for ALL interfaces (recommended) or type interface name (e.g. $NETWORK_INTERFACE): " sc_if
-                _tcpmss_apply "pmtu" "" "$sc_if"
-                read -r -p "Press [Enter] to continue..."
-                ;;
-            3)
-                read -r -p "Enter IPv4 MSS value (536-1460, e.g. 1240 or ${recommended_pmtu_mss}): " custom_mss
-                if [[ ! "$custom_mss" =~ ^[0-9]+$ ]] || (( custom_mss < 536 || custom_mss > 1460 )); then
-                    echo -e "${RED}Invalid MSS value (must be between 536 and 1460).${NC}"
-                else
-                    read -r -p "Scope - press Enter for ALL interfaces (recommended) or type interface name: " sc_if
-                    _tcpmss_apply "fixed" "$custom_mss" "$sc_if"
-                fi
-                read -r -p "Press [Enter] to continue..."
-                ;;
-            4)
-                echo -e "\n${CYAN}${BOLD}--- IPv4 mangle TCPMSS rules (pkts / bytes) ---${NC}"
-                iptables -t mangle -nvL FORWARD 2>/dev/null | grep -E 'Chain|pkts|TCPMSS' || echo "  None"
-                iptables -t mangle -nvL OUTPUT 2>/dev/null | grep -E 'Chain|pkts|TCPMSS' || echo "  None"
-                if command -v ip6tables >/dev/null 2>&1; then
-                    echo -e "\n${CYAN}${BOLD}--- IPv6 mangle TCPMSS rules (pkts / bytes) ---${NC}"
-                    ip6tables -t mangle -nvL FORWARD 2>/dev/null | grep -E 'Chain|pkts|TCPMSS' || echo "  None"
-                    ip6tables -t mangle -nvL OUTPUT 2>/dev/null | grep -E 'Chain|pkts|TCPMSS' || echo "  None"
-                fi
-                read -r -p "Press [Enter] to continue..."
-                ;;
-            5)
-                _tcpmss_remove_all
-                echo -e "${GREEN}TCPMSS Clamping rules and systemd service removed.${NC}"
-                read -r -p "Press [Enter] to continue..."
-                ;;
-            6) return 0 ;;
-            *) echo -e "${RED}Invalid option.${NC}"; sleep 1 ;;
-        esac
-    done
-}
-
-# ==============================================================
-# 16) Network Speed & Latency Test
+# 14) Network Speed & Latency Test
 # ==============================================================
 speed_test() {
     echo -e "\n${YELLOW}Running Network Speed & Latency Test...${NC}"
@@ -1805,7 +1244,7 @@ speed_test() {
 }
 
 # ==============================================================
-# 17) Configure DNS (IPv4 & IPv6 + Persistent systemd-resolved)
+# 15) Configure DNS (IPv4 & IPv6 + Persistent systemd-resolved + Rollback)
 # ==============================================================
 _apply_dns_servers() {
     local -a servers=("$@")
@@ -1896,7 +1335,7 @@ configure_dns() {
 }
 
 # ==============================================================
-# 18) Show Current DNS & Resolver Status
+# 16) Show Current DNS & Resolver Status
 # ==============================================================
 show_dns() {
     echo -e "\n${YELLOW}Current DNS & Resolver Status${NC}"
@@ -1929,7 +1368,7 @@ show_dns() {
 }
 
 # ==============================================================
-# 19) Nameserver Fixer (Quick Reset: 1.1.1.1 & 8.8.8.8)
+# 17) Nameserver Fixer (Quick Reset: 1.1.1.1 & 8.8.8.8)
 # ==============================================================
 nameserver_fixer() {
     echo -e "\n${YELLOW}Setting DNS to 1.1.1.1 and 8.8.8.8 (persisted)...${NC}"
@@ -1940,7 +1379,7 @@ nameserver_fixer() {
 }
 
 # ==============================================================
-# 20) Full DNS Reset (systemd-resolved Restart + Flush + Status)
+# 18) Full DNS Reset (systemd-resolved Restart + Flush + Status)
 # ==============================================================
 reset_full_dns() {
     echo -e "\n${YELLOW}Full DNS Reset via systemd-resolved...${NC}"
@@ -1957,7 +1396,7 @@ reset_full_dns() {
 }
 
 # ==============================================================
-# 21) Reset DNS Full (Flush + Restart Resolved & NetworkManager)
+# 19) Reset DNS Full (Flush + Restart Resolved & NetworkManager)
 # ==============================================================
 reset_dns_full() {
     echo -e "\n${YELLOW}Full DNS Reset (Flush + Restart Resolved & NetworkManager)...${NC}"
@@ -1988,10 +1427,10 @@ reset_dns_full() {
 }
 
 # ==============================================================
-# 22, 23, 24) IPv6 Management
+# 20, 21, 22) IPv6 Management (Disable / Enable, All Interfaces)
 # ==============================================================
 _ipv6_apply() {
-    local val="$1"
+    local val="$1" # 0 = enable, 1 = disable
     local ok=1
     sysctl -w net.ipv6.conf.all.disable_ipv6="$val" >/dev/null 2>&1 || ok=0
     sysctl -w net.ipv6.conf.default.disable_ipv6="$val" >/dev/null 2>&1 || ok=0
@@ -2076,7 +1515,7 @@ manage_ipv6() {
 }
 
 # ==============================================================
-# 25) Firewall Management (UFW / Firewalld)
+# 23) Firewall Management (UFW / Firewalld)
 # ==============================================================
 manage_firewall() {
     while true; do
@@ -2135,7 +1574,7 @@ manage_firewall() {
 }
 
 # ==============================================================
-# 26) Swap Manager
+# 24) Swap Manager (Disk-checked + fallocate/dd safe fallback)
 # ==============================================================
 manage_swap() {
     while true; do
@@ -2212,7 +1651,7 @@ vm.vfs_cache_pressure = 50"
 }
 
 # ==============================================================
-# 27) Server Timezone Fixer (Asia/Tehran)
+# 25) Server Timezone Fixer (Asia/Tehran)
 # ==============================================================
 timezone_fixer() {
     echo -e "\n${YELLOW}Setting timezone to Asia/Tehran...${NC}"
@@ -2228,7 +1667,7 @@ timezone_fixer() {
 }
 
 # ==============================================================
-# 28) System Lock Fixer
+# 26) System Lock Fixer (Safe Stale dpkg/apt Lock Cleaner)
 # ==============================================================
 system_lock_fixer() {
     echo -e "\n${YELLOW}Checking dpkg / apt locks...${NC}"
@@ -2250,7 +1689,7 @@ system_lock_fixer() {
 }
 
 # ==============================================================
-# 29) GitHub Fixer
+# 27) GitHub Fixer (Picks Fastest Reachable raw.githubusercontent.com IP)
 # ==============================================================
 github_fixer() {
     echo -e "\n${YELLOW}Finding fastest IP for raw.githubusercontent.com...${NC}"
@@ -2272,7 +1711,7 @@ github_fixer() {
 }
 
 # ==============================================================
-# 30) Install Sub Template (3x-ui gotham-batman)
+# 28) Install Sub Template (3x-ui gotham-batman, Safe Atomic Download)
 # ==============================================================
 install_sub_template() {
     echo -e "\n${YELLOW}Installing 3x-ui sub template (gotham-batman)...${NC}"
@@ -2313,7 +1752,7 @@ install_sub_template() {
 }
 
 # ==============================================================
-# 31) Uninstall HAProxy
+# 29) Uninstall HAProxy (Complete Removal)
 # ==============================================================
 uninstall_haproxy_full() {
     if ! command -v haproxy >/dev/null 2>&1; then
@@ -2334,21 +1773,22 @@ uninstall_haproxy_full() {
 }
 
 # ==============================================================
-# 32) Version & Changelog
+# 30) Version & Changelog
 # ==============================================================
 show_version_info() {
     echo -e "\n${YELLOW}${SCRIPT_NAME} v${SCRIPT_VERSION} by ${AUTHOR}${NC}"
     print_separator
-    echo "Highlights in v11.2:"
-    echo "  - NEW: Turbo RAM + CPU + TCP Optimizer (Option 9) - multi-core RPS/RFS, CPU governor,"
-    echo "         NIC ring buffers, zero-stall VM tuning, systemd FD limits, BBR+fq & low-ping TCP stack"
-    echo "  - Persistent TCPMSS Clamping manager (Fixed 1240, Auto PMTU, Custom, IPv4+IPv6)"
-    echo "  - Live dashboard showing CPU cores/governor, RAM/Swap, Qdisc, TCPMSS & real DNS"
-    echo "  - Full Uninstall cleans all netopt services, sysctl drop-ins, RPS/RFS & TCPMSS rules"
+    echo "Highlights in v11.0:"
+    echo "  - Accurate live status dashboard (real DNS via resolvectl, live qdisc, RAM/Swap, fixed UFW/ICMP/IPv6 detection)"
+    echo "  - RAM-aware tuning for BBR, BBR+fq_codel, UDP Optimizer & CPU Optimizer (no OOM risks)"
+    echo "  - Ordered sysctl.d drop-ins (90-98) to prevent profile override conflicts"
+    echo "  - Binary-search Path MTU discovery & safe block-scoped Netplan/NM MTU persistence"
+    echo "  - Persistent systemd-resolved drop-in for DNS changes"
+    echo "  - Cleaned menu structure with Full Uninstall & Exit as the final two options"
 }
 
 # ==============================================================
-# 33) Reboot System
+# 31) Reboot System
 # ==============================================================
 system_reboot() {
     if ! confirm_action "Reboot system now?"; then
@@ -2362,14 +1802,12 @@ system_reboot() {
 }
 
 # ==============================================================
-# 34) FULL UNINSTALL
+# 32) FULL UNINSTALL (Removes Everything Managed by This Script)
 # ==============================================================
 full_uninstall() {
     echo -e "\n${RED}${BOLD}=== FULL UNINSTALL ===${NC}"
     echo "This will revert all changes made by this script:"
-    echo "  - All netopt sysctl.d profiles (Turbo, BBR, fq_codel, UDP, TCP Noise, TFO, TCP MUX, CPU, Swap)"
-    echo "  - Turbo RAM/CPU/TCP service (netopt-turbo.service), RPS/RFS & systemd FD limits"
-    echo "  - TCPMSS Clamping rules & netopt-tcpmss.service"
+    echo "  - All netopt sysctl.d profiles (BBR, fq_codel, UDP, TCP Noise, TFO, TCP MUX, CPU, Swap)"
     echo "  - IPv6 re-enabled & persisted"
     echo "  - MTU reset to 1500 + removal of MTU @reboot cron / systemd service"
     echo "  - DNS drop-in removed & resolvers reset"
@@ -2378,23 +1816,19 @@ full_uninstall() {
     echo "  - Optional: remove /swapfile, HAProxy, timezone reset, and script logs/config"
     if ! confirm_action "Proceed with FULL UNINSTALL?"; then return 0; fi
 
-    # 1. Turbo profile & Sysctl & BBR
-    _turbo_remove
+    # 1. Sysctl & BBR
     sysctl_unpersist_all
     sysctl -w net.ipv4.tcp_congestion_control=cubic >/dev/null 2>&1 || true
     sysctl -w net.core.default_qdisc=fq_codel >/dev/null 2>&1 || true
     sed -i '/# netopt soft nofile - start/,/# netopt soft nofile - end/d' /etc/security/limits.conf 2>/dev/null || true
 
-    # 2. TCPMSS Clamping
-    _tcpmss_remove_all
-
-    # 3. IPv6
+    # 2. IPv6
     if [[ -f /etc/sysctl.conf ]]; then
         sed -i -E '/^[[:space:]]*net\.ipv6\.conf\.(all|default|lo)\.disable_ipv6[[:space:]]*=/d' /etc/sysctl.conf
     fi
     _ipv6_apply 0
 
-    # 4. MTU & cron/systemd
+    # 3. MTU & cron/systemd
     if [[ -n "$NETWORK_INTERFACE" ]]; then
         _remove_mtu_cron_and_service "$NETWORK_INTERFACE"
         _remove_mtu_cron_and_service "eth0"
@@ -2404,13 +1838,13 @@ full_uninstall() {
         ip link set dev "$NETWORK_INTERFACE" txqueuelen 1000 2>/dev/null || true
     fi
 
-    # 5. CPU optimizer service & irqbalance
+    # 4. CPU optimizer service & irqbalance
     systemctl disable --now netopt-cpu.service 2>/dev/null || true
     rm -f /etc/systemd/system/netopt-cpu.service /usr/local/sbin/netopt-cpu-nic.sh
     systemctl disable --now irqbalance 2>/dev/null || true
     systemctl daemon-reload 2>/dev/null || true
 
-    # 6. DNS
+    # 5. DNS
     rm -f "$RESOLVED_DROPIN"
     if _detect_systemd_resolved; then
         [[ -n "$NETWORK_INTERFACE" ]] && resolvectl revert "$NETWORK_INTERFACE" 2>/dev/null || true
@@ -2419,10 +1853,10 @@ full_uninstall() {
         chattr -i /etc/resolv.conf 2>/dev/null || true
     fi
 
-    # 7. Hosts
+    # 6. Hosts
     sed -i '/raw\.githubusercontent\.com/d' /etc/hosts 2>/dev/null || true
 
-    # 8. Optional Swap removal
+    # 7. Optional Swap removal
     if [[ -f /swapfile ]]; then
         read -r -p "Also remove /swapfile? (y/n): " rm_sw
         if [[ "$rm_sw" =~ ^[Yy]$ ]]; then
@@ -2432,17 +1866,17 @@ full_uninstall() {
         fi
     fi
 
-    # 9. Optional HAProxy removal
+    # 8. Optional HAProxy removal
     if command -v haproxy >/dev/null 2>&1; then
         read -r -p "Also uninstall HAProxy? (y/n): " rm_hap
         [[ "$rm_hap" =~ ^[Yy]$ ]] && uninstall_haproxy_full
     fi
 
-    # 10. Optional Timezone revert
+    # 9. Optional Timezone revert
     read -r -p "Also revert timezone to UTC? (y/n): " tz
     [[ "$tz" =~ ^[Yy]$ ]] && timedatectl set-timezone UTC 2>/dev/null || true
 
-    # 11. Optional logs/config wipe
+    # 10. Optional logs/config wipe
     read -r -p "Also delete script config & log files? (y/n): " wipe
     if [[ "$wipe" =~ ^[Yy]$ ]]; then
         rm -rf "$CONFIG_FILE" "$LOG_FILE" /etc/tcp_mux.conf /var/backups/network_optimizer
@@ -2453,7 +1887,7 @@ full_uninstall() {
 }
 
 # ==============================================================
-# Main Menu (Ordered 1-35 | 34 = Full Uninstall, 35 = Exit)
+# Main Menu (Ordered 1-33 | 32 = Full Uninstall, 33 = Exit)
 # ==============================================================
 show_menu() {
     detect_distro
@@ -2462,7 +1896,7 @@ show_menu() {
 
     while true; do
         show_header
-        echo -e "${CYAN}${BOLD}[ TCP / UDP, RAM & CPU Optimization ]${NC}"
+        echo -e "${CYAN}${BOLD}[ TCP / UDP & Congestion Optimization ]${NC}"
         echo "  1) Install BBR Optimization (BBR + fq, RAM-aware)"
         echo "  2) BBR + fq_codel (High-Throughput / Anti-Bufferbloat)"
         echo "  3) Uninstall BBR (Restore cubic & clean configs)"
@@ -2471,46 +1905,44 @@ show_menu() {
         echo "  6) TCP Fast Open (Enable Mode 3, Persisted)"
         echo "  7) TCP MUX Configuration (Enhanced + Low-Latency)"
         echo "  8) CPU & Network Optimizer Suite"
-        echo -e "  9) ${GREEN}${BOLD}Turbo RAM + CPU + TCP Optimizer (Max Speed, Low Ping, Zero-Loss)${NC}"
         echo
-        echo -e "${CYAN}${BOLD}[ MTU, TCPMSS & Network Diagnostics ]${NC}"
-        echo " 10) Configure Custom MTU"
-        echo " 11) Find Best Path MTU (Binary PMTU Discovery)"
-        echo " 12) Ping MTU Size Test (DF Probe)"
-        echo " 13) Hetzner MTU Fixer (Reset MTU to 1500)"
-        echo " 14) Set MTU 1476 (Persist via @reboot Cron)"
-        echo " 15) TCPMSS Clamping (1240 / Auto PMTU / Custom, Persisted)"
-        echo " 16) Network Speed & Latency Test"
+        echo -e "${CYAN}${BOLD}[ MTU & Network Diagnostics ]${NC}"
+        echo "  9) Configure Custom MTU"
+        echo " 10) Find Best Path MTU (Binary PMTU Discovery)"
+        echo " 11) Ping MTU Size Test (DF Probe)"
+        echo " 12) Hetzner MTU Fixer (Reset MTU to 1500)"
+        echo " 13) Set MTU 1476 (Persist via @reboot Cron)"
+        echo " 14) Network Speed & Latency Test"
         echo
         echo -e "${CYAN}${BOLD}[ DNS Management ]${NC}"
-        echo " 17) Configure DNS (IPv4 & IPv6 + Reachability Check)"
-        echo " 18) Show Current DNS & Resolver Status"
-        echo " 19) Nameserver Fixer (Quick Reset: 1.1.1.1 & 8.8.8.8)"
-        echo " 20) Full DNS Reset (systemd-resolved Restart & Flush)"
-        echo " 21) Reset DNS Full (Flush + Restart Resolved & NetworkManager)"
+        echo " 15) Configure DNS (IPv4 & IPv6 + Reachability Check)"
+        echo " 16) Show Current DNS & Resolver Status"
+        echo " 17) Nameserver Fixer (Quick Reset: 1.1.1.1 & 8.8.8.8)"
+        echo " 18) Full DNS Reset (systemd-resolved Restart & Flush)"
+        echo " 19) Reset DNS Full (Flush + Restart Resolved & NetworkManager)"
         echo
         echo -e "${CYAN}${BOLD}[ IPv6 & Firewall ]${NC}"
-        echo " 22) Manage IPv6 (Interactive Menu)"
-        echo " 23) Disable IPv6 Permanently (All Interfaces)"
-        echo " 24) Enable IPv6 Permanently (All Interfaces)"
-        echo " 25) Firewall Management (UFW / Firewalld)"
+        echo " 20) Manage IPv6 (Interactive Menu)"
+        echo " 21) Disable IPv6 Permanently (All Interfaces)"
+        echo " 22) Enable IPv6 Permanently (All Interfaces)"
+        echo " 23) Firewall Management (UFW / Firewalld)"
         echo
         echo -e "${CYAN}${BOLD}[ System, Swap & Utilities ]${NC}"
-        echo " 26) Swap Manager (Create / Resize / Remove)"
-        echo " 27) Server Timezone Fixer (Asia/Tehran)"
-        echo " 28) System Lock Fixer (Clear Stale dpkg/apt Locks)"
-        echo " 29) GitHub Fixer (Fastest raw.githubusercontent.com IP)"
-        echo " 30) Install Sub Template (3x-ui gotham-batman)"
-        echo " 31) Uninstall HAProxy (Complete Removal)"
-        echo " 32) Check Version & Changelog"
-        echo " 33) Reboot System"
+        echo " 24) Swap Manager (Create / Resize / Remove)"
+        echo " 25) Server Timezone Fixer (Asia/Tehran)"
+        echo " 26) System Lock Fixer (Clear Stale dpkg/apt Locks)"
+        echo " 27) GitHub Fixer (Fastest raw.githubusercontent.com IP)"
+        echo " 28) Install Sub Template (3x-ui gotham-batman)"
+        echo " 29) Uninstall HAProxy (Complete Removal)"
+        echo " 30) Check Version & Changelog"
+        echo " 31) Reboot System"
         echo
         echo -e "${RED}${BOLD}[ Uninstall & Exit ]${NC}"
-        echo -e " 34) ${RED}FULL UNINSTALL (Remove All Changes & Restore Defaults)${NC}"
-        echo -e " 35) ${BOLD}Exit${NC}"
+        echo -e " 32) ${RED}FULL UNINSTALL (Remove All Changes & Restore Defaults)${NC}"
+        echo -e " 33) ${BOLD}Exit${NC}"
         echo
 
-        read -r -p "Enter your choice [1-35]: " choice
+        read -r -p "Enter your choice [1-33]: " choice
         local skip_pause=0
         case "$choice" in
             1)  install_bbr ;;
@@ -2521,38 +1953,36 @@ show_menu() {
             6)  tcp_fastopen_enable ;;
             7)  configure_tcp_mux ;;
             8)  cpu_optimizer; skip_pause=1 ;;
-            9)  turbo_ram_cpu_tcp; skip_pause=1 ;;
-            10)
+            9)
                 echo -e "Current MTU: ${CURRENT_MTU}"
                 read -r -p "Enter new MTU (576-9000): " m
                 [[ "$m" =~ ^[0-9]+$ ]] && configure_mtu "$m" || echo -e "${RED}Invalid MTU.${NC}"
                 ;;
-            11) find_best_mtu ;;
-            12) ping_mtu ;;
-            13) hetzner_mtu_fixer ;;
-            14) set_mtu_1476 ;;
-            15) manage_tcpmss; skip_pause=1 ;;
-            16) speed_test ;;
-            17) configure_dns ;;
-            18) show_dns ;;
-            19) nameserver_fixer ;;
-            20) reset_full_dns ;;
-            21) reset_dns_full ;;
-            22) manage_ipv6; skip_pause=1 ;;
-            23) ipv6_disable_full ;;
-            24) enable_ipv6 ;;
-            25) manage_firewall; skip_pause=1 ;;
-            26) manage_swap; skip_pause=1 ;;
-            27) timezone_fixer ;;
-            28) system_lock_fixer ;;
-            29) github_fixer ;;
-            30) install_sub_template ;;
-            31) uninstall_haproxy_full ;;
-            32) show_version_info ;;
-            33) system_reboot ;;
-            34) full_uninstall ;;
-            35) echo -e "${GREEN}Bye!${NC}"; exit 0 ;;
-            *)  echo -e "${RED}Invalid option! Choose 1-35.${NC}" ;;
+            10) find_best_mtu ;;
+            11) ping_mtu ;;
+            12) hetzner_mtu_fixer ;;
+            13) set_mtu_1476 ;;
+            14) speed_test ;;
+            15) configure_dns ;;
+            16) show_dns ;;
+            17) nameserver_fixer ;;
+            18) reset_full_dns ;;
+            19) reset_dns_full ;;
+            20) manage_ipv6; skip_pause=1 ;;
+            21) ipv6_disable_full ;;
+            22) enable_ipv6 ;;
+            23) manage_firewall; skip_pause=1 ;;
+            24) manage_swap; skip_pause=1 ;;
+            25) timezone_fixer ;;
+            26) system_lock_fixer ;;
+            27) github_fixer ;;
+            28) install_sub_template ;;
+            29) uninstall_haproxy_full ;;
+            30) show_version_info ;;
+            31) system_reboot ;;
+            32) full_uninstall ;;
+            33) echo -e "${GREEN}Bye!${NC}"; exit 0 ;;
+            *)  echo -e "${RED}Invalid option! Choose 1-33.${NC}" ;;
         esac
 
         if [[ "$skip_pause" -eq 0 ]]; then
