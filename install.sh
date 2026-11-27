@@ -2,12 +2,12 @@
 
 # =========================================================
 # Ultimate Network Optimizer
-# Version 10.3 - Added persistent fq VIP profile
+# Version 10.4 - Added persistent TCPMSS Clamping optimizer
 # Author: Parham Pahlevan
 # =========================================================
 
 SCRIPT_NAME="Ultimate Network Optimizer"
-SCRIPT_VERSION="10.3"
+SCRIPT_VERSION="10.4"
 AUTHOR="Parham Pahlevan"
 CONFIG_FILE="/etc/network_optimizer.conf"
 LOG_FILE="/var/log/network_optimizer.log"
@@ -15,6 +15,11 @@ BACKUP_DIR="/var/backups/network_optimizer"
 SYSCTL_D_DIR="/etc/sysctl.d"
 RESOLVED_D_DIR="/etc/systemd/resolved.conf.d"
 NETOPT_TAG="90-netopt"
+
+TCPMSS_CHAIN="NETOPT_TCPMSS"
+TCPMSS_CONF="/etc/network_optimizer_tcpmss.conf"
+TCPMSS_SCRIPT="/usr/local/sbin/netopt-tcpmss.sh"
+TCPMSS_SERVICE="/etc/systemd/system/netopt-tcpmss.service"
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -230,6 +235,18 @@ show_header() {
         echo -e "${YELLOW}BBR Status: ${GREEN}Enabled${NC}"
     else
         echo -e "${YELLOW}BBR Status: ${RED}Disabled (${bbr_status:-unknown})${NC}"
+    fi
+
+    if command -v iptables >/dev/null 2>&1 && iptables -w -t mangle -S "$TCPMSS_CHAIN" >/dev/null 2>&1; then
+        local mss_rule
+        mss_rule=$(iptables -w -t mangle -S "$TCPMSS_CHAIN" 2>/dev/null | grep -oE '(--set-mss [0-9]+|--clamp-mss-to-pmtu)' | head -n1)
+        if [[ -n "$mss_rule" ]]; then
+            echo -e "${YELLOW}TCPMSS Clamping: ${GREEN}Active (${mss_rule})${NC}"
+        else
+            echo -e "${YELLOW}TCPMSS Clamping: ${RED}Disabled${NC}"
+        fi
+    else
+        echo -e "${YELLOW}TCPMSS Clamping: ${RED}Disabled${NC}"
     fi
 
     if command -v ufw >/dev/null 2>&1; then
@@ -877,8 +894,8 @@ EOT
 
 self_update() {
     echo -e "${YELLOW}Local version: $SCRIPT_VERSION${NC}"
-    echo -e "${YELLOW}10.3: Added persistent 'fq VIP' profile (BBR + fq_codel + conntrack +${NC}"
-    echo -e "${YELLOW}hashsize + limits.conf + file-max) with full reboot persistence.${NC}"
+    echo -e "${YELLOW}10.4: Added persistent TCPMSS Clamping optimizer (1240 preset, auto PMTU,${NC}"
+    echo -e "${YELLOW}auto MTU-40, or custom MSS) with dedicated systemd unit & full cleanup.${NC}"
 }
 
 manage_firewall() {
@@ -1227,8 +1244,8 @@ EOT
     if ! grep -q "# netopt soft nofile" /etc/security/limits.conf 2>/dev/null; then
         cat >> /etc/security/limits.conf <<EOT
 # netopt soft nofile - added by $SCRIPT_NAME
-* soft nofile 1048576
-* hard nofile 1048576
+- soft nofile 1048576
+- hard nofile 1048576
 root soft nofile 1048576
 root hard nofile 1048576
 EOT
@@ -1238,7 +1255,7 @@ EOT
     echo -e "${YELLOW}BBR pacing accuracy, use 'Install BBR Optimization' instead (uses fq).${NC}"
 }
 
-# ========== NEW (10.3): fq VIP (Persistent) ==========
+# ========== fq VIP (Persistent) ==========
 fq_vip() {
     echo -e "${YELLOW}Applying fq VIP profile (persisted across reboots)...${NC}"
     print_separator
@@ -1312,8 +1329,8 @@ EOT
     fi
     cat >> /etc/security/limits.conf <<EOT
 # netopt fq-vip limits - added by $SCRIPT_NAME
-* soft nofile 2048576
-* hard nofile 2048576
+- soft nofile 2048576
+- hard nofile 2048576
 root soft nofile 2048576
 root hard nofile 2048576
 # end netopt fq-vip limits
@@ -1335,6 +1352,269 @@ EOT
     echo "  nf_conntrack_expect_max = ${ct_exp:-n/a}"
     echo "  nf_conntrack hashsize   = ${ct_hash:-n/a}"
     echo "  fs.file-max             = ${fmax:-n/a}"
+}
+
+# ========== NEW (10.4): TCPMSS Clamping Optimizer (Persistent) ==========
+_tcpmss_write_runner() {
+    mkdir -p "$(dirname "$TCPMSS_SCRIPT")"
+    cat > "$TCPMSS_SCRIPT" <<'EOT'
+#!/bin/bash
+# Managed by Ultimate Network Optimizer - TCPMSS Clamping runner
+set -u
+
+CHAIN="NETOPT_TCPMSS"
+CONF="/etc/network_optimizer_tcpmss.conf"
+
+_clean_chain() {
+    local tool="$1"
+    command -v "$tool" >/dev/null 2>&1 || return 0
+    while "$tool" -w -t mangle -D FORWARD -j "$CHAIN" 2>/dev/null; do :; done
+    while "$tool" -w -t mangle -D OUTPUT  -j "$CHAIN" 2>/dev/null; do :; done
+    "$tool" -w -t mangle -F "$CHAIN" 2>/dev/null || true
+    "$tool" -w -t mangle -X "$CHAIN" 2>/dev/null || true
+}
+
+if [[ "${1:-start}" == "stop" ]]; then
+    _clean_chain iptables
+    _clean_chain ip6tables
+    exit 0
+fi
+
+if [[ ! -f "$CONF" ]]; then
+    echo "TCPMSS config not found: $CONF" >&2
+    exit 1
+fi
+
+# shellcheck disable=SC1090
+. "$CONF"
+
+modprobe xt_TCPMSS 2>/dev/null || true
+command -v iptables >/dev/null 2>&1 || { echo "iptables not found" >&2; exit 1; }
+
+MSS_V4=""
+MSS_V6=""
+
+case "${TCPMSS_MODE:-}" in
+    pmtu)
+        ;;
+    fixed)
+        if [[ ! "${TCPMSS_VALUE:-}" =~ ^[0-9]+$ ]] || [ "$TCPMSS_VALUE" -lt 536 ] || [ "$TCPMSS_VALUE" -gt 1460 ]; then
+            echo "Invalid TCPMSS_VALUE: ${TCPMSS_VALUE:-empty}" >&2
+            exit 1
+        fi
+        MSS_V4="$TCPMSS_VALUE"
+        MSS_V6=$((TCPMSS_VALUE - 20))
+        [ "$MSS_V6" -lt 536 ] && MSS_V6=536
+        ;;
+    auto-mtu)
+        local_if="${TCPMSS_IFACE:-}"
+        if [[ -z "$local_if" || ! -f "/sys/class/net/$local_if/mtu" ]]; then
+            local_if=$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
+        fi
+        live_mtu=$(cat "/sys/class/net/${local_if:-eth0}/mtu" 2>/dev/null || echo 1500)
+        [[ ! "$live_mtu" =~ ^[0-9]+$ ]] && live_mtu=1500
+        MSS_V4=$((live_mtu - 40))
+        [ "$MSS_V4" -lt 536 ] && MSS_V4=536
+        [ "$MSS_V4" -gt 1460 ] && MSS_V4=1460
+        MSS_V6=$((live_mtu - 60))
+        [ "$MSS_V6" -lt 536 ] && MSS_V6=536
+        [ "$MSS_V6" -gt 1440 ] && MSS_V6=1440
+        ;;
+    *)
+        echo "Unknown TCPMSS_MODE: ${TCPMSS_MODE:-empty}" >&2
+        exit 1
+        ;;
+esac
+
+_apply_chain() {
+    local tool="$1"
+    local mode="$2"
+    local mss="$3"
+
+    "$tool" -w -t mangle -N "$CHAIN" 2>/dev/null || true
+    "$tool" -w -t mangle -F "$CHAIN"
+
+    if [[ "$mode" == "pmtu" ]]; then
+        "$tool" -w -t mangle -A "$CHAIN" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
+    else
+        "$tool" -w -t mangle -A "$CHAIN" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss "$mss"
+    fi
+
+    "$tool" -w -t mangle -C FORWARD -j "$CHAIN" 2>/dev/null || "$tool" -w -t mangle -I FORWARD 1 -j "$CHAIN"
+    "$tool" -w -t mangle -C OUTPUT  -j "$CHAIN" 2>/dev/null || "$tool" -w -t mangle -I OUTPUT  1 -j "$CHAIN"
+}
+
+_apply_chain iptables "$TCPMSS_MODE" "$MSS_V4"
+
+if command -v ip6tables >/dev/null 2>&1; then
+    v6_disabled=$(sysctl -n net.ipv6.conf.all.disable_ipv6 2>/dev/null || echo 0)
+    if [[ "$v6_disabled" != "1" ]]; then
+        _apply_chain ip6tables "$TCPMSS_MODE" "$MSS_V6" 2>/dev/null || true
+    else
+        _clean_chain ip6tables
+    fi
+fi
+EOT
+    chmod 755 "$TCPMSS_SCRIPT"
+}
+
+_tcpmss_install_persistence() {
+    if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+        cat > "$TCPMSS_SERVICE" <<EOT
+[Unit]
+Description=$SCRIPT_NAME - TCPMSS Clamping
+After=network-online.target ufw.service firewalld.service netfilter-persistent.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=$TCPMSS_SCRIPT start
+ExecStop=$TCPMSS_SCRIPT stop
+
+[Install]
+WantedBy=multi-user.target
+EOT
+        systemctl daemon-reload
+        systemctl enable netopt-tcpmss.service >/dev/null 2>&1
+        systemctl restart netopt-tcpmss.service
+        return $?
+    else
+        "$TCPMSS_SCRIPT" start || return 1
+        if command -v crontab >/dev/null 2>&1; then
+            local existing
+            existing=$(crontab -l 2>/dev/null || true)
+            existing=$(echo "$existing" | grep -v "netopt-tcpmss.sh")
+            (printf '%s\n' "$existing"; echo "@reboot sleep 10 && $TCPMSS_SCRIPT start") | sed '/^$/d' | crontab -
+        fi
+        return 0
+    fi
+}
+
+_tcpmss_cleanup() {
+    if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+        systemctl stop netopt-tcpmss.service 2>/dev/null || true
+        systemctl disable netopt-tcpmss.service 2>/dev/null || true
+    fi
+    if [[ -x "$TCPMSS_SCRIPT" ]]; then
+        "$TCPMSS_SCRIPT" stop 2>/dev/null || true
+    else
+        local tool
+        for tool in iptables ip6tables; do
+            if command -v "$tool" >/dev/null 2>&1; then
+                while "$tool" -w -t mangle -D FORWARD -j "$TCPMSS_CHAIN" 2>/dev/null; do :; done
+                while "$tool" -w -t mangle -D OUTPUT  -j "$TCPMSS_CHAIN" 2>/dev/null; do :; done
+                "$tool" -w -t mangle -F "$TCPMSS_CHAIN" 2>/dev/null || true
+                "$tool" -w -t mangle -X "$TCPMSS_CHAIN" 2>/dev/null || true
+            fi
+        done
+    fi
+    if command -v crontab >/dev/null 2>&1; then
+        local existing
+        existing=$(crontab -l 2>/dev/null || true)
+        if echo "$existing" | grep -q "netopt-tcpmss.sh"; then
+            echo "$existing" | grep -v "netopt-tcpmss.sh" | crontab -
+        fi
+    fi
+    rm -f "$TCPMSS_SERVICE" "$TCPMSS_SCRIPT" "$TCPMSS_CONF"
+    if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+        systemctl daemon-reload 2>/dev/null || true
+    fi
+}
+
+_tcpmss_apply() {
+    local mode="$1"
+    local val="${2:-}"
+
+    if ! command -v iptables >/dev/null 2>&1; then
+        echo -e "${RED}iptables is not installed on this system.${NC}"
+        return 1
+    fi
+
+    cat > "$TCPMSS_CONF" <<EOT
+# Managed by $SCRIPT_NAME
+TCPMSS_MODE="$mode"
+TCPMSS_VALUE="$val"
+TCPMSS_IFACE="$NETWORK_INTERFACE"
+EOT
+
+    _tcpmss_write_runner
+    if _tcpmss_install_persistence; then
+        echo -e "${GREEN}TCPMSS Clamping applied and persisted across reboots!${NC}"
+        echo -e "${YELLOW}Active IPv4 mangle rules ($TCPMSS_CHAIN):${NC}"
+        iptables -w -t mangle -S "$TCPMSS_CHAIN" 2>/dev/null | sed 's/^/  /'
+        if command -v ip6tables >/dev/null 2>&1 && ip6tables -w -t mangle -S "$TCPMSS_CHAIN" >/dev/null 2>&1; then
+            echo -e "${YELLOW}Active IPv6 mangle rules ($TCPMSS_CHAIN):${NC}"
+            ip6tables -w -t mangle -S "$TCPMSS_CHAIN" 2>/dev/null | sed 's/^/  /'
+        fi
+    else
+        echo -e "${RED}Failed to apply TCPMSS Clamping rules.${NC}"
+        return 1
+    fi
+}
+
+configure_tcpmss() {
+    echo -e "\n${YELLOW}TCPMSS Clamping Optimizer (Persistent)${NC}"
+    print_separator
+    local live_mtu auto_mss
+    live_mtu=$(cat "/sys/class/net/$NETWORK_INTERFACE/mtu" 2>/dev/null || echo 1500)
+    auto_mss=$((live_mtu - 40))
+    [ "$auto_mss" -lt 536 ] && auto_mss=536
+    [ "$auto_mss" -gt 1460 ] && auto_mss=1460
+
+    echo -e "Current Interface: ${BOLD}${NETWORK_INTERFACE}${NC} | Live MTU: ${BOLD}${live_mtu}${NC} (MTU-40 = ${BOLD}${auto_mss}${NC})"
+    print_separator
+    echo "1) Preset 1240 (Recommended for tunnels / GRE / WireGuard)"
+    echo "2) Auto PMTU Clamping (--clamp-mss-to-pmtu)"
+    echo "3) Auto from Interface MTU (dynamic live MTU - 40, currently ${auto_mss})"
+    echo "4) Custom MSS value (536 - 1460)"
+    echo "5) Show active TCPMSS rules & persistence status"
+    echo "6) Remove / Disable TCPMSS Clamping"
+    echo "7) Back"
+    read -p "Choice [1-7]: " tc_choice
+    case $tc_choice in
+        1)
+            _tcpmss_apply "fixed" "1240"
+            ;;
+        2)
+            _tcpmss_apply "pmtu" ""
+            ;;
+        3)
+            _tcpmss_apply "auto-mtu" ""
+            ;;
+        4)
+            read -p "Enter custom MSS (536-1460, e.g., 1240 or 1360): " custom_mss
+            if [[ ! "$custom_mss" =~ ^[0-9]+$ ]] || [ "$custom_mss" -lt 536 ] || [ "$custom_mss" -gt 1460 ]; then
+                echo -e "${RED}Invalid MSS value! Enter a number between 536 and 1460.${NC}"
+                return 1
+            fi
+            _tcpmss_apply "fixed" "$custom_mss"
+            ;;
+        5)
+            echo -e "\n${BOLD}=== IPv4 mangle ($TCPMSS_CHAIN) ===${NC}"
+            if command -v iptables >/dev/null 2>&1 && iptables -w -t mangle -S "$TCPMSS_CHAIN" >/dev/null 2>&1; then
+                iptables -w -t mangle -S "$TCPMSS_CHAIN"
+                iptables -w -t mangle -S FORWARD | grep "$TCPMSS_CHAIN" || true
+                iptables -w -t mangle -S OUTPUT  | grep "$TCPMSS_CHAIN" || true
+            else
+                echo "  Not configured"
+            fi
+            if command -v ip6tables >/dev/null 2>&1 && ip6tables -w -t mangle -S "$TCPMSS_CHAIN" >/dev/null 2>&1; then
+                echo -e "\n${BOLD}=== IPv6 mangle ($TCPMSS_CHAIN) ===${NC}"
+                ip6tables -w -t mangle -S "$TCPMSS_CHAIN"
+            fi
+            if command -v systemctl >/dev/null 2>&1 && [[ -f "$TCPMSS_SERVICE" ]]; then
+                echo -e "\n${BOLD}=== systemd service ===${NC}"
+                systemctl status netopt-tcpmss.service --no-pager -l 2>/dev/null | head -n 12
+            fi
+            ;;
+        6)
+            _tcpmss_cleanup
+            echo -e "${GREEN}TCPMSS Clamping rules and persistence removed.${NC}"
+            ;;
+        7) return 0 ;;
+        *) echo -e "${RED}Invalid choice.${NC}" ;;
+    esac
 }
 
 nameserver_fixer() {
@@ -1817,6 +2097,7 @@ full_uninstall() {
     echo -e "${RED}${BOLD}=== FULL UNINSTALL ===${NC}"
     echo "This attempts to undo every change this script can make:"
     echo "  - MTU, DNS, IPv6, BBR/fq-VIP/UDP/TCP-noise/TCP-FastOpen/CPU-optimizer sysctl tuning"
+    echo "  - TCPMSS Clamping iptables/ip6tables rules & systemd persistence"
     echo "  - HAProxy (full package purge, if installed)"
     echo "  - the GitHub-fixer /etc/hosts entry"
     echo "  - MTU 1476 @reboot cron job, modprobe/modules-load/tmpfiles & limits.conf entries"
@@ -1826,6 +2107,7 @@ full_uninstall() {
 
     sysctl_unpersist_all
     _fq_vip_cleanup_aux
+    _tcpmss_cleanup
     _clean_sysctl_conf_ipv6
     _ipv6_apply 0
 
@@ -1874,7 +2156,7 @@ full_uninstall() {
 
     read -p "Also delete this script's backups/config/log files? (y/n): " wipe
     if [[ "$wipe" =~ ^[Yy]$ ]]; then
-        rm -rf "$BACKUP_DIR" "$CONFIG_FILE" "$LOG_FILE" /etc/tcp_mux.conf
+        rm -rf "$BACKUP_DIR" "$CONFIG_FILE" "$LOG_FILE" /etc/tcp_mux.conf "$TCPMSS_CONF"
     fi
 
     echo -e "${GREEN}Full uninstall complete. A reboot is recommended to confirm a clean state.${NC}"
@@ -2144,8 +2426,9 @@ show_menu() {
         echo "31) Install Sub Template (3x-ui gotham-batman)"
         echo "32) Set MTU 1476 (persist via @reboot cron)"
         echo "33) fq VIP"
-        echo "34) Exit"
-        read -p "Enter your choice [1-34]: " choice
+        echo "34) TCPMSS Clamping Optimizer (1240 / Auto PMTU / Custom, persisted)"
+        echo "35) Exit"
+        read -p "Enter your choice [1-35]: " choice
         choice="${choice// /}"
         case $choice in
             1)  install_bbr ;;
@@ -2181,7 +2464,8 @@ show_menu() {
             31) install_sub_template ;;
             32) set_mtu_1476 ;;
             33) fq_vip ;;
-            34) echo -e "${GREEN}Bye!${NC}"; exit 0 ;;
+            34) configure_tcpmss ;;
+            35) echo -e "${GREEN}Bye!${NC}"; exit 0 ;;
             *)  echo -e "${RED}Invalid option!${NC}" ;;
         esac
         read -p "Press [Enter] to continue..."
