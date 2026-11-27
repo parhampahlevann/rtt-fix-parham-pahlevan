@@ -2,12 +2,12 @@
 
 # =========================================================
 # Ultimate Network Optimizer
-# Version 10.4 - Added persistent TCPMSS Clamping optimizer
+# Version 10.5 - Added TCPMSS auto-benchmark & tcpdump live verifier
 # Author: Parham Pahlevan
 # =========================================================
 
 SCRIPT_NAME="Ultimate Network Optimizer"
-SCRIPT_VERSION="10.4"
+SCRIPT_VERSION="10.5"
 AUTHOR="Parham Pahlevan"
 CONFIG_FILE="/etc/network_optimizer.conf"
 LOG_FILE="/var/log/network_optimizer.log"
@@ -728,7 +728,6 @@ install_bbr() {
         return 1
     fi
 
-    # Remove conflicting qdisc/BBR drop-ins so alphabetical order doesn't override fq
     sysctl_unpersist "fqcodel"
     sysctl_unpersist "fqvip"
 
@@ -894,8 +893,8 @@ EOT
 
 self_update() {
     echo -e "${YELLOW}Local version: $SCRIPT_VERSION${NC}"
-    echo -e "${YELLOW}10.4: Added persistent TCPMSS Clamping optimizer (1240 preset, auto PMTU,${NC}"
-    echo -e "${YELLOW}auto MTU-40, or custom MSS) with dedicated systemd unit & full cleanup.${NC}"
+    echo -e "${YELLOW}10.5: Added auto-benchmark for fastest/most stable TCPMSS (PMTU + speed +${NC}"
+    echo -e "${YELLOW}retransmits + jitter) and live tcpdump SYN MSS verification tool.${NC}"
 }
 
 manage_firewall() {
@@ -1188,7 +1187,6 @@ bbr_fq_codel() {
         return 1
     fi
 
-    # Remove conflicting drop-ins so alphabetical order doesn't conflict
     sysctl_unpersist "bbr"
     sysctl_unpersist "fqvip"
 
@@ -1268,11 +1266,9 @@ fq_vip() {
 
     modprobe nf_conntrack 2>/dev/null || true
 
-    # Remove conflicting BBR/fq_codel drop-ins so fq VIP takes clean precedence
     sysctl_unpersist "bbr"
     sysctl_unpersist "fqcodel"
 
-    # Persist kernel modules so nf_conntrack & tcp_bbr load before sysctl on boot
     mkdir -p /etc/modules-load.d /etc/modprobe.d /etc/tmpfiles.d
     cat > "/etc/modules-load.d/${NETOPT_TAG}-fqvip.conf" <<EOT
 # Managed by $SCRIPT_NAME (fq VIP)
@@ -1280,7 +1276,6 @@ tcp_bbr
 nf_conntrack
 EOT
 
-    # Persist nf_conntrack hashsize (modprobe.d for modular load + tmpfiles.d for built-in/initramfs)
     cat > "/etc/modprobe.d/${NETOPT_TAG}-fqvip.conf" <<EOT
 # Managed by $SCRIPT_NAME (fq VIP)
 options nf_conntrack hashsize=1012144
@@ -1290,7 +1285,6 @@ EOT
 w /sys/module/nf_conntrack/parameters/hashsize - - - - 1012144
 EOT
 
-    # Apply live hashsize & nf_conntrack_expect_max
     if [ -w /sys/module/nf_conntrack/parameters/hashsize ]; then
         echo 1012144 > /sys/module/nf_conntrack/parameters/hashsize 2>/dev/null
     fi
@@ -1298,7 +1292,6 @@ EOT
         echo 65535 > /proc/sys/net/netfilter/nf_conntrack_expect_max 2>/dev/null
     fi
 
-    # Persist all requested sysctl keys via drop-in & apply live
     local content
     content=$(cat <<'EOT'
 net.ipv4.tcp_rmem = 4096 87380 134217728
@@ -1320,7 +1313,6 @@ EOT
     sysctl_persist "fqvip" "$content"
     command -v tc >/dev/null 2>&1 && tc qdisc replace dev "$NETWORK_INTERFACE" root fq_codel 2>/dev/null
 
-    # Persist limits.conf idempotently (no duplicate blocks on re-runs)
     if grep -q "# netopt soft nofile" /etc/security/limits.conf 2>/dev/null; then
         sed -i '/# netopt soft nofile/,/root hard nofile 1048576/d' /etc/security/limits.conf
     fi
@@ -1354,7 +1346,7 @@ EOT
     echo "  fs.file-max             = ${fmax:-n/a}"
 }
 
-# ========== NEW (10.4): TCPMSS Clamping Optimizer (Persistent) ==========
+# ========== TCPMSS Clamping Optimizer (10.5: Auto-Benchmark + tcpdump Verifier) ==========
 _tcpmss_write_runner() {
     mkdir -p "$(dirname "$TCPMSS_SCRIPT")"
     cat > "$TCPMSS_SCRIPT" <<'EOT'
@@ -1553,68 +1545,489 @@ EOT
     fi
 }
 
-configure_tcpmss() {
-    echo -e "\n${YELLOW}TCPMSS Clamping Optimizer (Persistent)${NC}"
-    print_separator
-    local live_mtu auto_mss
-    live_mtu=$(cat "/sys/class/net/$NETWORK_INTERFACE/mtu" 2>/dev/null || echo 1500)
-    auto_mss=$((live_mtu - 40))
-    [ "$auto_mss" -lt 536 ] && auto_mss=536
-    [ "$auto_mss" -gt 1460 ] && auto_mss=1460
+_get_tcp_retrans() {
+    awk '
+        /^Tcp:/ && !hdr {
+            for (i=1; i<=NF; i++) if ($i == "RetransSegs") col=i
+            hdr=1; next
+        }
+        /^Tcp:/ && hdr && col { print $col; exit }
+    ' /proc/net/snmp 2>/dev/null || echo 0
+}
 
-    echo -e "Current Interface: ${BOLD}${NETWORK_INTERFACE}${NC} | Live MTU: ${BOLD}${live_mtu}${NC} (MTU-40 = ${BOLD}${auto_mss}${NC})"
+_tcpmss_set_temp_v4() {
+    local mss="$1"
+    modprobe xt_TCPMSS 2>/dev/null || true
+    iptables -w -t mangle -N "$TCPMSS_CHAIN" 2>/dev/null || true
+    iptables -w -t mangle -F "$TCPMSS_CHAIN"
+    iptables -w -t mangle -A "$TCPMSS_CHAIN" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss "$mss"
+    iptables -w -t mangle -C FORWARD -j "$TCPMSS_CHAIN" 2>/dev/null || iptables -w -t mangle -I FORWARD 1 -j "$TCPMSS_CHAIN"
+    iptables -w -t mangle -C OUTPUT  -j "$TCPMSS_CHAIN" 2>/dev/null || iptables -w -t mangle -I OUTPUT  1 -j "$TCPMSS_CHAIN"
+}
+
+_tcpmss_clear_temp_v4() {
+    while iptables -w -t mangle -D FORWARD -j "$TCPMSS_CHAIN" 2>/dev/null; do :; done
+    while iptables -w -t mangle -D OUTPUT  -j "$TCPMSS_CHAIN" 2>/dev/null; do :; done
+    iptables -w -t mangle -F "$TCPMSS_CHAIN" 2>/dev/null || true
+    iptables -w -t mangle -X "$TCPMSS_CHAIN" 2>/dev/null || true
+}
+
+# ========== Auto-Find Fastest & Most Stable TCPMSS ==========
+_tcpmss_find_best() {
+    echo -e "\n${YELLOW}Auto-Find Fastest & Most Stable TCPMSS${NC}"
     print_separator
-    echo "1) Preset 1240 (Recommended for tunnels / GRE / WireGuard)"
-    echo "2) Auto PMTU Clamping (--clamp-mss-to-pmtu)"
-    echo "3) Auto from Interface MTU (dynamic live MTU - 40, currently ${auto_mss})"
-    echo "4) Custom MSS value (536 - 1460)"
-    echo "5) Show active TCPMSS rules & persistence status"
-    echo "6) Remove / Disable TCPMSS Clamping"
-    echo "7) Back"
-    read -p "Choice [1-7]: " tc_choice
-    case $tc_choice in
-        1)
-            _tcpmss_apply "fixed" "1240"
-            ;;
-        2)
-            _tcpmss_apply "pmtu" ""
-            ;;
-        3)
-            _tcpmss_apply "auto-mtu" ""
-            ;;
-        4)
-            read -p "Enter custom MSS (536-1460, e.g., 1240 or 1360): " custom_mss
-            if [[ ! "$custom_mss" =~ ^[0-9]+$ ]] || [ "$custom_mss" -lt 536 ] || [ "$custom_mss" -gt 1460 ]; then
-                echo -e "${RED}Invalid MSS value! Enter a number between 536 and 1460.${NC}"
+
+    if ! command -v iptables >/dev/null 2>&1; then
+        echo -e "${RED}iptables is required for TCPMSS testing.${NC}"
+        return 1
+    fi
+    if ! command -v curl >/dev/null 2>&1; then
+        echo -e "${RED}curl is required for TCPMSS throughput/stability benchmark.${NC}"
+        return 1
+    fi
+
+    echo -e "${BLUE}Enter a custom HTTP(S) test URL (e.g. a file on your peer server),${NC}"
+    read -p "or press Enter to auto-select a reachable endpoint: " user_url
+
+    local test_url=""
+    if [[ -n "$user_url" ]]; then
+        if curl -4 -fsSL --connect-timeout 4 --max-time 8 -o /dev/null "$user_url" 2>/dev/null; then
+            test_url="$user_url"
+        else
+            echo -e "${RED}Custom URL is not reachable over IPv4: $user_url${NC}"
+            return 1
+        fi
+    else
+        local default_urls=(
+            "https://speed.cloudflare.com/__down?bytes=2000000"
+            "https://cachefly.cachefly.net/1mb.test"
+            "https://proof.ovh.net/files/1Mb.dat"
+            "https://speed.hetzner.de/1MB.bin"
+            "https://1.1.1.1"
+        )
+        local u
+        echo -e "${YELLOW}Selecting reachable benchmark endpoint...${NC}"
+        for u in "${default_urls[@]}"; do
+            if curl -4 -fsSL --connect-timeout 4 --max-time 8 -o /dev/null "$u" 2>/dev/null; then
+                test_url="$u"
+                break
+            fi
+        done
+    fi
+
+    if [[ -z "$test_url" ]]; then
+        echo -e "${RED}No reachable IPv4 test endpoint found. Try providing a custom URL.${NC}"
+        return 1
+    fi
+    echo -e "${GREEN}Test endpoint: $test_url${NC}"
+
+    # Extract host for PMTU discovery
+    local target_host ping_host
+    target_host=$(echo "$test_url" | sed -E 's|^https?://([^/:]+).*|\1|')
+    ping_host="$target_host"
+    if ! ping -4 -c 1 -W 2 "$ping_host" >/dev/null 2>&1; then
+        ping_host="1.1.1.1"
+        ping -4 -c 1 -W 2 "$ping_host" >/dev/null 2>&1 || ping_host="8.8.8.8"
+    fi
+
+    # Step 1: Discover safe Path MTU ceiling
+    local live_mtu max_pmtu=0 m payload
+    live_mtu=$(cat "/sys/class/net/$NETWORK_INTERFACE/mtu" 2>/dev/null || echo 1500)
+    echo -e "${YELLOW}Step 1/2: Checking Path MTU ceiling to $ping_host (interface MTU=$live_mtu)...${NC}"
+    for m in 1500 1492 1480 1472 1460 1440 1420 1400 1380 1360 1340 1320 1300 1280; do
+        [ "$m" -gt "$live_mtu" ] && continue
+        payload=$((m - 28))
+        if ping -4 -M do -s "$payload" -c 2 -W 2 "$ping_host" >/dev/null 2>&1; then
+            max_pmtu=$m
+            break
+        fi
+    done
+
+    local max_safe_mss
+    if [ "$max_pmtu" -gt 0 ]; then
+        max_safe_mss=$((max_pmtu - 40))
+        echo -e "${GREEN}Max non-fragmenting PMTU: $max_pmtu -> Safe MSS ceiling: $max_safe_mss${NC}"
+    else
+        max_safe_mss=$((live_mtu - 40))
+        [ "$max_safe_mss" -gt 1460 ] && max_safe_mss=1460
+        echo -e "${YELLOW}ICMP DF probe blocked on path; using interface MTU ceiling: $max_safe_mss${NC}"
+    fi
+    [ "$max_safe_mss" -lt 1200 ] && max_safe_mss=1240
+
+    # Build deduplicated candidate list <= max_safe_mss (always includes 1240 and safe ceiling)
+    local raw_cands=("$max_safe_mss" 1460 1420 1380 1360 1320 1280 1240 1200 1160)
+    local candidates=() c exists x
+    for c in "${raw_cands[@]}"; do
+        [ "$c" -gt "$max_safe_mss" ] && continue
+        [ "$c" -lt 536 ] && continue
+        exists=0
+        for x in "${candidates[@]}"; do
+            [ "$x" -eq "$c" ] && exists=1 && break
+        done
+        [ "$exists" -eq 0 ] && candidates+=("$c")
+    done
+
+    # Snapshot current TCPMSS state for safe restoration
+    local had_chain=0 prev_rules_file=""
+    if iptables -w -t mangle -S "$TCPMSS_CHAIN" >/dev/null 2>&1; then
+        had_chain=1
+        prev_rules_file=$(mktemp)
+        iptables -w -t mangle -S "$TCPMSS_CHAIN" > "$prev_rules_file" 2>/dev/null
+    fi
+
+    _restore_tcpmss_after_bench() {
+        if [[ "$had_chain" -eq 1 && -x "$TCPMSS_SCRIPT" && -f "$TCPMSS_CONF" ]]; then
+            "$TCPMSS_SCRIPT" start >/dev/null 2>&1 || true
+        elif [[ "$had_chain" -eq 1 && -n "$prev_rules_file" && -s "$prev_rules_file" ]]; then
+            _tcpmss_clear_temp_v4
+            iptables -w -t mangle -N "$TCPMSS_CHAIN" 2>/dev/null || true
+            while IFS= read -r rline; do
+                if [[ "$rline" == -A* ]]; then
+                    # shellcheck disable=SC2086
+                    iptables -w -t mangle $rline 2>/dev/null || true
+                fi
+            done < "$prev_rules_file"
+            iptables -w -t mangle -I FORWARD 1 -j "$TCPMSS_CHAIN" 2>/dev/null || true
+            iptables -w -t mangle -I OUTPUT  1 -j "$TCPMSS_CHAIN" 2>/dev/null || true
+        else
+            _tcpmss_clear_temp_v4
+        fi
+        [ -n "$prev_rules_file" ] && rm -f "$prev_rules_file"
+    }
+
+    trap '_restore_tcpmss_after_bench; trap - INT TERM; echo -e "\n${YELLOW}Benchmark interrupted; previous TCPMSS state restored.${NC}"; return 130' INT TERM
+
+    echo -e "\n${YELLOW}Step 2/2: Benchmarking ${#candidates[@]} TCPMSS candidates (3 runs each)...${NC}"
+    printf "%-6s | %-7s | %-11s | %-11s | %-10s | %-8s | %-8s\n" \
+        "MSS" "Success" "Speed(Mbps)" "Connect(ms)" "Jitter(ms)" "Retrans" "Score"
+    echo "-------+---------+-------------+-------------+------------+----------+---------"
+
+    local runs=3 best_mss="" best_score="0" best_summary=""
+    local cand r_before r_after r_delta ok_runs sum_mbps sum_conn min_conn max_conn
+    local res code t_conn spd_bps mbps conn_ms avg_mbps avg_conn jitter score
+
+    for cand in "${candidates[@]}"; do
+        _tcpmss_set_temp_v4 "$cand"
+        r_before=$(_get_tcp_retrans)
+        ok_runs=0
+        sum_mbps="0"
+        sum_conn="0"
+        min_conn="999999"
+        max_conn="0"
+
+        for _ in $(seq 1 "$runs"); do
+            res=$(curl -4 -fsSL -o /dev/null --connect-timeout 4 --max-time 8 \
+                -w "%{http_code} %{time_connect} %{speed_download}" "$test_url" 2>/dev/null || true)
+            if [[ -n "$res" ]]; then
+                read -r code t_conn spd_bps <<< "$res"
+                if [[ "$code" =~ ^[23][0-9][0-9]$ ]]; then
+                    ((ok_runs++))
+                    mbps=$(awk -v s="${spd_bps:-0}" 'BEGIN{printf "%.3f", s / 125000}')
+                    conn_ms=$(awk -v t="${t_conn:-0}" 'BEGIN{printf "%.2f", t * 1000}')
+                    sum_mbps=$(awk -v a="$sum_mbps" -v b="$mbps" 'BEGIN{printf "%.3f", a + b}')
+                    sum_conn=$(awk -v a="$sum_conn" -v b="$conn_ms" 'BEGIN{printf "%.2f", a + b}')
+                    min_conn=$(awk -v a="$min_conn" -v b="$conn_ms" 'BEGIN{print (b < a) ? b : a}')
+                    max_conn=$(awk -v a="$max_conn" -v b="$conn_ms" 'BEGIN{print (b > a) ? b : a}')
+                fi
+            fi
+        done
+
+        r_after=$(_get_tcp_retrans)
+        r_delta=$((r_after - r_before))
+        [ "$r_delta" -lt 0 ] && r_delta=0
+
+        if [ "$ok_runs" -eq 0 ]; then
+            printf "%-6s | %-7s | %-11s | %-11s | %-10s | %-8s | %-8s\n" \
+                "$cand" "0/$runs" "FAIL" "FAIL" "-" "$r_delta" "0.00"
+            continue
+        fi
+
+        avg_mbps=$(awk -v s="$sum_mbps" -v n="$ok_runs" 'BEGIN{printf "%.2f", s / n}')
+        avg_conn=$(awk -v s="$sum_conn" -v n="$ok_runs" 'BEGIN{printf "%.1f", s / n}')
+        jitter=$(awk -v mx="$max_conn" -v mn="$min_conn" 'BEGIN{printf "%.1f", (mx > mn) ? (mx - mn) : 0}')
+
+        # Composite score: favors 100% success, 0 retransmissions, low jitter, high speed & low connect latency
+        score=$(awk -v ok="$ok_runs" -v tot="$runs" -v mbps="$avg_mbps" -v conn="$avg_conn" -v jit="$jitter" -v ret="$r_delta" '
+            BEGIN {
+                sr = ok / tot
+                ret_pen = 1.0 / (1.0 + ret * 0.35)
+                jit_pen = 1.0 / (1.0 + jit / 150.0)
+                if (mbps > 0.05) {
+                    sc = (mbps * 10.0) * (sr * sr) * ret_pen * jit_pen / (1.0 + conn / 1000.0)
+                } else {
+                    sc = (10000.0 / (conn + 10.0)) * (sr * sr) * ret_pen * jit_pen
+                }
+                printf "%.2f", sc
+            }')
+
+        printf "%-6s | %-7s | %-11s | %-11s | %-10s | %-8s | %-8s\n" \
+            "$cand" "${ok_runs}/${runs}" "$avg_mbps" "$avg_conn" "$jitter" "$r_delta" "$score"
+
+        if awk -v a="$score" -v b="$best_score" 'BEGIN{exit !(a > b)}'; then
+            best_score="$score"
+            best_mss="$cand"
+            best_summary="Speed=${avg_mbps} Mbps, Connect=${avg_conn} ms, Jitter=${jitter} ms, Retrans=${r_delta}, Success=${ok_runs}/${runs}"
+        fi
+    done
+
+    trap - INT TERM
+    _restore_tcpmss_after_bench
+
+    print_separator
+    if [[ -z "$best_mss" ]]; then
+        echo -e "${RED}All TCPMSS candidates failed during benchmark.${NC}"
+        return 1
+    fi
+
+    echo -e "${GREEN}${BOLD}Best (Fastest & Most Stable) TCPMSS: ${best_mss}${NC}"
+    echo -e "${GREEN}Metrics: ${best_summary} (Score: ${best_score})${NC}"
+    read -p "Apply and persist TCPMSS ${best_mss} across reboots now? (y/n): " apply_best
+    if [[ "$apply_best" =~ ^[Yy]$ ]]; then
+        _tcpmss_apply "fixed" "$best_mss"
+    else
+        echo -e "${YELLOW}Skipped applying. Previous TCPMSS configuration remains intact.${NC}"
+    fi
+}
+
+# ========== Live TCPMSS Verification with tcpdump ==========
+_tcpmss_live_test() {
+    echo -e "\n${YELLOW}Live TCPMSS Verification (tcpdump SYN Packet Check)${NC}"
+    print_separator
+
+    if ! command -v tcpdump >/dev/null 2>&1; then
+        echo -e "${YELLOW}tcpdump is not installed.${NC}"
+        read -p "Install tcpdump now? (y/n): " inst_td
+        if [[ "$inst_td" =~ ^[Yy]$ ]]; then
+            if command -v apt-get >/dev/null 2>&1; then
+                apt-get update -qq && apt-get install -y tcpdump
+            elif command -v dnf >/dev/null 2>&1; then
+                dnf install -y tcpdump
+            elif command -v yum >/dev/null 2>&1; then
+                yum install -y tcpdump
+            else
+                echo -e "${RED}Unsupported package manager; install tcpdump manually.${NC}"
                 return 1
             fi
-            _tcpmss_apply "fixed" "$custom_mss"
-            ;;
-        5)
-            echo -e "\n${BOLD}=== IPv4 mangle ($TCPMSS_CHAIN) ===${NC}"
-            if command -v iptables >/dev/null 2>&1 && iptables -w -t mangle -S "$TCPMSS_CHAIN" >/dev/null 2>&1; then
-                iptables -w -t mangle -S "$TCPMSS_CHAIN"
-                iptables -w -t mangle -S FORWARD | grep "$TCPMSS_CHAIN" || true
-                iptables -w -t mangle -S OUTPUT  | grep "$TCPMSS_CHAIN" || true
+        else
+            return 1
+        fi
+    fi
+
+    if ! command -v tcpdump >/dev/null 2>&1; then
+        echo -e "${RED}tcpdump installation failed.${NC}"
+        return 1
+    fi
+
+    local active_rule="none" expected_mss=""
+    if command -v iptables >/dev/null 2>&1 && iptables -w -t mangle -S "$TCPMSS_CHAIN" >/dev/null 2>&1; then
+        active_rule=$(iptables -w -t mangle -S "$TCPMSS_CHAIN" 2>/dev/null | grep -oE '(--set-mss [0-9]+|--clamp-mss-to-pmtu)' | head -n1)
+        expected_mss=$(echo "$active_rule" | awk '/--set-mss/ {print $2}')
+    fi
+    echo -e "Current active rule in ${BOLD}${TCPMSS_CHAIN}${NC}: ${GREEN}${active_rule:-none}${NC}"
+    print_separator
+    echo "1) Active Probe Test (sends outgoing TCP SYN & verifies MSS on wire - OUTPUT)"
+    echo "2) Passive Sniff Test (captures live SYN packets on chosen interface - FORWARD/Tunnel)"
+    echo "3) Back"
+    read -p "Choice [1-3]: " td_mode
+
+    case $td_mode in
+        1)
+            read -p "Interface to capture on [default: $NETWORK_INTERFACE]: " cap_if
+            cap_if=${cap_if:-$NETWORK_INTERFACE}
+            if [[ "$cap_if" != "any" ]] && ! ip link show "$cap_if" >/dev/null 2>&1; then
+                echo -e "${RED}Interface '$cap_if' does not exist.${NC}"
+                return 1
+            fi
+
+            read -p "Target host/IP [default: 1.1.1.1]: " probe_host
+            probe_host=${probe_host:-1.1.1.1}
+            read -p "Target TCP port [default: 443]: " probe_port
+            probe_port=${probe_port:-443}
+            if [[ ! "$probe_port" =~ ^[0-9]+$ ]] || [ "$probe_port" -lt 1 ] || [ "$probe_port" -gt 65535 ]; then
+                echo -e "${RED}Invalid port.${NC}"
+                return 1
+            fi
+
+            local probe_ip="$probe_host"
+            if ! validate_ip "$probe_ip"; then
+                probe_ip=$(getent ahostsv4 "$probe_host" 2>/dev/null | awk '{print $1; exit}')
+            fi
+            if [[ -z "$probe_ip" ]]; then
+                echo -e "${RED}Could not resolve IPv4 address for: $probe_host${NC}"
+                return 1
+            fi
+
+            local cap_file td_pid observed_list first_mss
+            cap_file=$(mktemp)
+
+            echo -e "${YELLOW}Capturing outgoing TCP SYN to ${probe_ip}:${probe_port} on ${cap_if}...${NC}"
+            timeout 6 tcpdump -n -l -i "$cap_if" -c 3 \
+                "tcp and dst host $probe_ip and dst port $probe_port and (tcp[tcpflags] & (tcp-syn|tcp-ack) == tcp-syn)" \
+                >"$cap_file" 2>/dev/null &
+            td_pid=$!
+
+            sleep 0.5
+            # Trigger 2 fresh TCP SYN handshakes
+            timeout 2 bash -c "exec 3<>/dev/tcp/$probe_ip/$probe_port" 2>/dev/null || true
+            sleep 0.3
+            timeout 2 bash -c "exec 3<>/dev/tcp/$probe_ip/$probe_port" 2>/dev/null || true
+
+            sleep 0.5
+            kill "$td_pid" 2>/dev/null || true
+            wait "$td_pid" 2>/dev/null || true
+
+            print_separator
+            if [ ! -s "$cap_file" ]; then
+                echo -e "${RED}No matching outgoing TCP SYN packets captured on $cap_if.${NC}"
+                echo -e "${YELLOW}Tip: Try interface 'any' or check if traffic routes via a different interface.${NC}"
+                rm -f "$cap_file"
+                return 1
+            fi
+
+            echo -e "${BOLD}Captured SYN packets:${NC}"
+            cat "$cap_file"
+            print_separator
+
+            observed_list=$(grep -oE 'mss [0-9]+' "$cap_file" | awk '{print $2}' | sort -u)
+            first_mss=$(echo "$observed_list" | head -n1)
+            rm -f "$cap_file"
+
+            if [[ -n "$observed_list" ]]; then
+                echo -e "${GREEN}${BOLD}Observed TCP SYN MSS on wire: $(echo "$observed_list" | tr '\n' ' ')${NC}"
+                if [[ -n "$expected_mss" ]]; then
+                    if [[ "$first_mss" == "$expected_mss" ]]; then
+                        echo -e "${GREEN}VERIFIED: Outgoing MSS ($first_mss) matches active TCPMSS clamping rule ($expected_mss).${NC}"
+                    elif [ "$first_mss" -lt "$expected_mss" ]; then
+                        echo -e "${YELLOW}INFO: Outgoing MSS ($first_mss) is already lower than clamp ceiling ($expected_mss).${NC}"
+                    else
+                        echo -e "${RED}MISMATCH: Outgoing MSS ($first_mss) exceeds configured clamp ($expected_mss). Check iptables mangle order or offload/NIC.${NC}"
+                    fi
+                fi
             else
-                echo "  Not configured"
-            fi
-            if command -v ip6tables >/dev/null 2>&1 && ip6tables -w -t mangle -S "$TCPMSS_CHAIN" >/dev/null 2>&1; then
-                echo -e "\n${BOLD}=== IPv6 mangle ($TCPMSS_CHAIN) ===${NC}"
-                ip6tables -w -t mangle -S "$TCPMSS_CHAIN"
-            fi
-            if command -v systemctl >/dev/null 2>&1 && [[ -f "$TCPMSS_SERVICE" ]]; then
-                echo -e "\n${BOLD}=== systemd service ===${NC}"
-                systemctl status netopt-tcpmss.service --no-pager -l 2>/dev/null | head -n 12
+                echo -e "${YELLOW}SYN captured, but no 'mss' TCP option was printed in tcpdump output.${NC}"
             fi
             ;;
-        6)
-            _tcpmss_cleanup
-            echo -e "${GREEN}TCPMSS Clamping rules and persistence removed.${NC}"
+        2)
+            read -p "Interface to sniff (e.g. any, $NETWORK_INTERFACE, gretap1) [default: any]: " sniff_if
+            sniff_if=${sniff_if:-any}
+            if [[ "$sniff_if" != "any" ]] && ! ip link show "$sniff_if" >/dev/null 2>&1; then
+                echo -e "${RED}Interface '$sniff_if' does not exist.${NC}"
+                return 1
+            fi
+            read -p "Capture duration in seconds [default: 8]: " sniff_sec
+            sniff_sec=${sniff_sec:-8}
+            if [[ ! "$sniff_sec" =~ ^[0-9]+$ ]] || [ "$sniff_sec" -lt 2 ] || [ "$sniff_sec" -gt 60 ]; then
+                echo -e "${RED}Invalid duration (2-60 seconds).${NC}"
+                return 1
+            fi
+
+            local sniff_file
+            sniff_file=$(mktemp)
+            echo -e "${YELLOW}Sniffing up to 20 TCP SYN packets on '$sniff_if' for ${sniff_sec}s...${NC}"
+            timeout "$sniff_sec" tcpdump -n -l -i "$sniff_if" -c 20 \
+                "tcp and (tcp[tcpflags] & (tcp-syn|tcp-ack) == tcp-syn)" \
+                >"$sniff_file" 2>/dev/null || true
+
+            print_separator
+            if [ ! -s "$sniff_file" ]; then
+                echo -e "${YELLOW}No TCP SYN packets observed during ${sniff_sec}s on $sniff_if.${NC}"
+            else
+                echo -e "${BOLD}Captured SYN packets:${NC}"
+                cat "$sniff_file"
+                print_separator
+                echo -e "${BOLD}Observed MSS distribution (count | mss):${NC}"
+                grep -oE 'mss [0-9]+' "$sniff_file" | sort | uniq -c | sort -rn | sed 's/^/  /'
+            fi
+            rm -f "$sniff_file"
             ;;
-        7) return 0 ;;
+        3) return 0 ;;
         *) echo -e "${RED}Invalid choice.${NC}" ;;
     esac
+}
+
+configure_tcpmss() {
+    while true; do
+        clear
+        echo -e "${BLUE}${BOLD}=====================================================${NC}"
+        echo -e "${YELLOW}${BOLD}   TCPMSS Clamping Optimizer (Persistent)${NC}"
+        echo -e "${BLUE}${BOLD}=====================================================${NC}"
+        local live_mtu auto_mss active_rule
+        live_mtu=$(cat "/sys/class/net/$NETWORK_INTERFACE/mtu" 2>/dev/null || echo 1500)
+        auto_mss=$((live_mtu - 40))
+        [ "$auto_mss" -lt 536 ] && auto_mss=536
+        [ "$auto_mss" -gt 1460 ] && auto_mss=1460
+
+        active_rule="Disabled"
+        if command -v iptables >/dev/null 2>&1 && iptables -w -t mangle -S "$TCPMSS_CHAIN" >/dev/null 2>&1; then
+            local found_rule
+            found_rule=$(iptables -w -t mangle -S "$TCPMSS_CHAIN" 2>/dev/null | grep -oE '(--set-mss [0-9]+|--clamp-mss-to-pmtu)' | head -n1)
+            [[ -n "$found_rule" ]] && active_rule="Active ($found_rule)"
+        fi
+
+        echo -e "Interface: ${BOLD}${NETWORK_INTERFACE}${NC} | Live MTU: ${BOLD}${live_mtu}${NC} (MTU-40 = ${BOLD}${auto_mss}${NC})"
+        echo -e "TCPMSS Status: ${GREEN}${active_rule}${NC}"
+        print_separator
+        echo "1) Preset 1240 (Recommended for tunnels / GRE / WireGuard)"
+        echo "2) Auto PMTU Clamping (--clamp-mss-to-pmtu)"
+        echo "3) Auto from Interface MTU (dynamic live MTU - 40, currently ${auto_mss})"
+        echo "4) Custom MSS value (536 - 1460)"
+        echo "5) Auto-Find Fastest & Most Stable TCPMSS (benchmark + apply)"
+        echo "6) Live TCPMSS Test with tcpdump (verify actual outgoing SYN MSS)"
+        echo "7) Show active TCPMSS rules & persistence status"
+        echo "8) Remove / Disable TCPMSS Clamping"
+        echo "9) Back to Main Menu"
+        read -p "Choice [1-9]: " tc_choice
+        case $tc_choice in
+            1)
+                _tcpmss_apply "fixed" "1240"
+                ;;
+            2)
+                _tcpmss_apply "pmtu" ""
+                ;;
+            3)
+                _tcpmss_apply "auto-mtu" ""
+                ;;
+            4)
+                read -p "Enter custom MSS (536-1460, e.g., 1240 or 1360): " custom_mss
+                if [[ ! "$custom_mss" =~ ^[0-9]+$ ]] || [ "$custom_mss" -lt 536 ] || [ "$custom_mss" -gt 1460 ]; then
+                    echo -e "${RED}Invalid MSS value! Enter a number between 536 and 1460.${NC}"
+                else
+                    _tcpmss_apply "fixed" "$custom_mss"
+                fi
+                ;;
+            5)
+                _tcpmss_find_best
+                ;;
+            6)
+                _tcpmss_live_test
+                ;;
+            7)
+                echo -e "\n${BOLD}=== IPv4 mangle ($TCPMSS_CHAIN) ===${NC}"
+                if command -v iptables >/dev/null 2>&1 && iptables -w -t mangle -S "$TCPMSS_CHAIN" >/dev/null 2>&1; then
+                    iptables -w -t mangle -S "$TCPMSS_CHAIN"
+                    iptables -w -t mangle -S FORWARD | grep "$TCPMSS_CHAIN" || true
+                    iptables -w -t mangle -S OUTPUT  | grep "$TCPMSS_CHAIN" || true
+                else
+                    echo "  Not configured"
+                fi
+                if command -v ip6tables >/dev/null 2>&1 && ip6tables -w -t mangle -S "$TCPMSS_CHAIN" >/dev/null 2>&1; then
+                    echo -e "\n${BOLD}=== IPv6 mangle ($TCPMSS_CHAIN) ===${NC}"
+                    ip6tables -w -t mangle -S "$TCPMSS_CHAIN"
+                fi
+                if command -v systemctl >/dev/null 2>&1 && [[ -f "$TCPMSS_SERVICE" ]]; then
+                    echo -e "\n${BOLD}=== systemd service ===${NC}"
+                    systemctl status netopt-tcpmss.service --no-pager -l 2>/dev/null | head -n 12
+                fi
+                ;;
+            8)
+                _tcpmss_cleanup
+                echo -e "${GREEN}TCPMSS Clamping rules and persistence removed.${NC}"
+                ;;
+            9) return 0 ;;
+            *) echo -e "${RED}Invalid choice.${NC}" ;;
+        esac
+        read -p "Press [Enter] to continue..."
+    done
 }
 
 nameserver_fixer() {
@@ -2426,7 +2839,7 @@ show_menu() {
         echo "31) Install Sub Template (3x-ui gotham-batman)"
         echo "32) Set MTU 1476 (persist via @reboot cron)"
         echo "33) fq VIP"
-        echo "34) TCPMSS Clamping Optimizer (1240 / Auto PMTU / Custom, persisted)"
+        echo "34) TCPMSS Clamping Optimizer (1240 / Auto-Benchmark / tcpdump)"
         echo "35) Exit"
         read -p "Enter your choice [1-35]: " choice
         choice="${choice// /}"
@@ -2464,7 +2877,7 @@ show_menu() {
             31) install_sub_template ;;
             32) set_mtu_1476 ;;
             33) fq_vip ;;
-            34) configure_tcpmss ;;
+            34) configure_tcpmss; continue ;;
             35) echo -e "${GREEN}Bye!${NC}"; exit 0 ;;
             *)  echo -e "${RED}Invalid option!${NC}" ;;
         esac
