@@ -2,46 +2,35 @@
 
 # =========================================================
 # Ultimate Network Optimizer
-# Version 11.0 - Full Bugfix, RAM-Aware Tuning & Clean Menu
+# Version 10.2 - Bug fixes, accurate tuning & cleaned menu
 # Author: Parham Pahlevan
 # =========================================================
 
 SCRIPT_NAME="Ultimate Network Optimizer"
-SCRIPT_VERSION="11.0"
+SCRIPT_VERSION="10.2"
 AUTHOR="Parham Pahlevan"
-
 CONFIG_FILE="/etc/network_optimizer.conf"
 LOG_FILE="/var/log/network_optimizer.log"
+BACKUP_DIR="/var/backups/network_optimizer"
 SYSCTL_D_DIR="/etc/sysctl.d"
 RESOLVED_D_DIR="/etc/systemd/resolved.conf.d"
-RESOLVED_DROPIN="${RESOLVED_D_DIR}/90-netopt-dns.conf"
+NETOPT_TAG="90-netopt"
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
 BLUE='\033[0;34m'
-CYAN='\033[0;36m'
 NC='\033[0m'
 BOLD='\033[1m'
 
+DNS_SERVERS=("1.1.1.1" "1.0.0.1")
+DNS_SERVICES=( "systemd-resolved" "resolvconf" "dnsmasq" "unbound" "bind9" "named" "NetworkManager" )
+declare -A DETECTED_SERVICES_STATUS
+
 DISTRO="unknown"
 DISTRO_VERSION=""
-NETWORK_INTERFACE=""
-DEFAULT_MTU=1500
-CURRENT_MTU=1500
-DNS_SERVERS=("1.1.1.1" "1.0.0.1")
 
-mkdir -p "$(dirname "$LOG_FILE")"
-touch "$LOG_FILE"
-
-# Clean timestamped logger (avoids ANSI garbage & interactive prompt lag)
-log_action() {
-    printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$1" >> "$LOG_FILE"
-}
-
-print_separator() {
-    echo -e "${BLUE}------------------------------------------------------------${NC}"
-}
+print_separator() { echo "-----------------------------------------------------"; }
 
 check_root() {
     if [[ $EUID -ne 0 ]]; then
@@ -52,7 +41,7 @@ check_root() {
 
 check_requirements() {
     local missing=()
-    for cmd in ip awk grep sed date sysctl; do
+    for cmd in ip awk grep sed date; do
         command -v "$cmd" >/dev/null 2>&1 || missing+=("$cmd")
     done
     if [ ${#missing[@]} -gt 0 ]; then
@@ -61,53 +50,49 @@ check_requirements() {
     fi
 }
 
+detect_interface() {
+    local iface
+    iface=$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
+    if [[ -z "$iface" ]]; then
+        iface=$(ip route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
+    fi
+    if [[ -z "$iface" ]]; then
+        iface=$(ls -1 /sys/class/net 2>/dev/null | grep -v '^lo$' | head -n1)
+    fi
+    echo "$iface"
+}
+
+init_runtime() {
+    mkdir -p "$(dirname "$LOG_FILE")"
+    mkdir -p "$BACKUP_DIR"
+    touch "$LOG_FILE"
+    exec > >(tee -a "$LOG_FILE") 2>&1
+
+    NETWORK_INTERFACE=$(detect_interface)
+    DEFAULT_MTU=$(cat "/sys/class/net/$NETWORK_INTERFACE/mtu" 2>/dev/null || echo 1500)
+    CURRENT_MTU=$DEFAULT_MTU
+    CURRENT_DNS=$(_get_live_dns)
+}
+
 confirm_action() {
     local message="$1"
     echo -e "${RED}WARNING: $message${NC}"
-    read -r -p "Are you sure? (yes/no): " confirm
-    [[ "$confirm" =~ ^([yY][eE][sS]|[yY])$ ]]
+    read -p "Are you sure? (yes/no): " confirm
+    [[ "$confirm" == "yes" || "$confirm" == "y" ]]
 }
 
 detect_distro() {
     if [ -f /etc/os-release ]; then
         # shellcheck disable=SC1091
         . /etc/os-release
-        DISTRO="${ID:-unknown}"
-        DISTRO_VERSION="${VERSION_ID:-}"
+        DISTRO=$ID
+        DISTRO_VERSION=$VERSION_ID
     elif command -v lsb_release >/dev/null 2>&1; then
         DISTRO=$(lsb_release -si | tr '[:upper:]' '[:lower:]')
         DISTRO_VERSION=$(lsb_release -sr)
     else
         DISTRO="unknown"
-        DISTRO_VERSION=""
     fi
-}
-
-detect_interface() {
-    local iface
-    iface=$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
-    if [[ -z "$iface" ]]; then
-        iface=$(ip -6 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
-    fi
-    if [[ -z "$iface" ]]; then
-        iface=$(ip -o link show up 2>/dev/null | awk -F': ' '$2 != "lo" {print $2; exit}' | cut -d'@' -f1)
-    fi
-    NETWORK_INTERFACE="$iface"
-    if [[ -n "$NETWORK_INTERFACE" && -r "/sys/class/net/$NETWORK_INTERFACE/mtu" ]]; then
-        DEFAULT_MTU=$(cat "/sys/class/net/$NETWORK_INTERFACE/mtu" 2>/dev/null || echo 1500)
-        CURRENT_MTU="$DEFAULT_MTU"
-    fi
-}
-
-_get_ram_mb() {
-    awk '/^MemTotal:/ {printf "%d", $2/1024}' /proc/meminfo 2>/dev/null || echo 1024
-}
-
-_get_ram_pages() {
-    local kb page_size
-    kb=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null || echo 1048576)
-    page_size=$(getconf PAGESIZE 2>/dev/null || echo 4096)
-    echo $(( (kb * 1024) / page_size ))
 }
 
 _detect_systemd_resolved() {
@@ -115,25 +100,56 @@ _detect_systemd_resolved() {
 }
 
 _get_live_dns() {
-    local dns=""
-    if _detect_systemd_resolved; then
-        if [[ -n "$NETWORK_INTERFACE" ]]; then
-            dns=$(resolvectl dns "$NETWORK_INTERFACE" 2>/dev/null | sed -E 's/^.*:[[:space:]]*//' | xargs)
-        fi
-        if [[ -z "$dns" ]]; then
-            dns=$(resolvectl status 2>/dev/null | awk '/Current DNS Server:|DNS Servers:/ {for(i=3;i<=NF;i++) printf "%s ", $i}' | xargs)
-        fi
+    local dns_list=""
+    if _detect_systemd_resolved && [[ -n "$NETWORK_INTERFACE" ]]; then
+        dns_list=$(resolvectl dns "$NETWORK_INTERFACE" 2>/dev/null | sed 's/^[^:]*:[[:space:]]*//' | tr '\n' ' ')
     fi
-    if [[ -z "$dns" && -f /etc/resolv.conf ]]; then
-        dns=$(awk '/^[[:space:]]*nameserver[[:space:]]+/ {printf "%s ", $2}' /etc/resolv.conf | xargs)
+    if [[ -z "${dns_list// /}" ]]; then
+        dns_list=$(awk '/^[[:space:]]*nameserver[[:space:]]+/ {print $2}' /etc/resolv.conf 2>/dev/null | tr '\n' ' ')
     fi
-    echo "${dns:-None}"
+    echo "${dns_list:-unknown}"
+}
+
+_resolved_persist_dns() {
+    mkdir -p "$RESOLVED_D_DIR"
+    cat > "${RESOLVED_D_DIR}/${NETOPT_TAG}-dns.conf" <<EOF
+# Managed by $SCRIPT_NAME
+[Resolve]
+DNS=$*
+EOF
+}
+
+_resolved_unpersist_dns() {
+    rm -f "${RESOLVED_D_DIR}/${NETOPT_TAG}-dns.conf"
+}
+
+# Dynamic memory-page calculator for safe, RAM-aware tcp_mem / udp_mem values
+_calc_mem_triplet() {
+    local pct_low="$1" pct_press="$2" pct_high="$3"
+    local total_kb page_kb total_pages low press high
+    total_kb=$(awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo 2>/dev/null)
+    total_kb=${total_kb:-1048576}
+    page_kb=$(( $(getconf PAGESIZE 2>/dev/null || echo 4096) / 1024 ))
+    [ "$page_kb" -lt 1 ] && page_kb=4
+    total_pages=$(( total_kb / page_kb ))
+    low=$(( total_pages * pct_low / 100 ))
+    press=$(( total_pages * pct_press / 100 ))
+    high=$(( total_pages * pct_high / 100 ))
+    [ "$low" -lt 16384 ] && low=16384
+    [ "$press" -lt 24576 ] && press=24576
+    [ "$high" -lt 32768 ] && high=32768
+    echo "$low $press $high"
 }
 
 save_config() {
+    local dns_serialized=""
+    local d
+    for d in "${DNS_SERVERS[@]}"; do
+        dns_serialized+="\"$d\" "
+    done
     cat > "$CONFIG_FILE" <<EOL
-MTU=$CURRENT_MTU
-DNS_SERVERS=(${DNS_SERVERS[*]})
+MTU="$CURRENT_MTU"
+DNS_SERVERS=(${dns_serialized% })
 NETWORK_INTERFACE="$NETWORK_INTERFACE"
 DISTRO="$DISTRO"
 DISTRO_VERSION="$DISTRO_VERSION"
@@ -141,189 +157,138 @@ EOL
 }
 
 load_config() {
+    local detected_iface="$NETWORK_INTERFACE"
     if [ -f "$CONFIG_FILE" ]; then
         # shellcheck disable=SC1090
         . "$CONFIG_FILE"
-        CURRENT_MTU="${MTU:-$CURRENT_MTU}"
+        [ -n "${MTU:-}" ] && CURRENT_MTU="$MTU"
+        if [[ -z "${NETWORK_INTERFACE:-}" || ! -d "/sys/class/net/$NETWORK_INTERFACE" ]]; then
+            NETWORK_INTERFACE="$detected_iface"
+        fi
     fi
-    # Always prefer live detected interface
-    local live_if
-    live_if=$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
-    [[ -n "$live_if" ]] && NETWORK_INTERFACE="$live_if"
 }
 
 # ==============================================================
-# Ordered, idempotent sysctl.d drop-in helpers
-# Priority order:
-#   90 = swap | 91 = cpu | 92 = tcpmux | 93 = bbr / fqcodel
-#   94 = udp  | 95 = noise | 96 = tfo  | 98 = ipv6-disable
+# Idempotent sysctl.d drop-in helpers.
 # ==============================================================
 sysctl_persist() {
-    local prio="$1"
-    local slug="$2"
-    local content="$3"
-    # Clean any older-priority file for the same slug first
-    rm -f "${SYSCTL_D_DIR}/"*"-netopt-${slug}.conf"
-    local file="${SYSCTL_D_DIR}/${prio}-netopt-${slug}.conf"
+    local slug="$1"
+    local content="$2"
+    local file="${SYSCTL_D_DIR}/${NETOPT_TAG}-${slug}.conf"
+    mkdir -p "$SYSCTL_D_DIR"
     {
-        echo "# Managed by $SCRIPT_NAME v$SCRIPT_VERSION"
+        echo "# Managed by $SCRIPT_NAME - do not edit by hand, re-run the menu option instead"
         echo "# Feature: $slug | Generated: $(date)"
         echo "$content"
     } > "$file"
     sysctl --system >/dev/null 2>&1
-    log_action "Applied sysctl drop-in: $file"
 }
 
 sysctl_unpersist() {
     local slug="$1"
-    rm -f "${SYSCTL_D_DIR}/"*"-netopt-${slug}.conf"
-    log_action "Removed sysctl drop-in for: $slug"
+    rm -f "${SYSCTL_D_DIR}/${NETOPT_TAG}-${slug}.conf"
 }
 
 sysctl_unpersist_all() {
-    rm -f "${SYSCTL_D_DIR}/"*"-netopt-"*.conf
-    if [[ -f /etc/sysctl.d/99-custom.conf ]]; then
-        sed -i -E '/^[[:space:]]*net\.ipv4\.tcp_fastopen[[:space:]]*=/d' /etc/sysctl.d/99-custom.conf
-        [[ ! -s /etc/sysctl.d/99-custom.conf ]] && rm -f /etc/sysctl.d/99-custom.conf
-    fi
+    rm -f "${SYSCTL_D_DIR}/${NETOPT_TAG}-"*.conf
     sysctl --system >/dev/null 2>&1
-    log_action "Removed all netopt sysctl drop-ins"
 }
 
-# ==============================================================
-# Accurate Live Status Dashboard
-# ==============================================================
 show_header() {
     clear
+    echo -e "${BLUE}${BOLD}====================================================="
+    echo -e "   ${SCRIPT_NAME} ${SCRIPT_VERSION} - ${AUTHOR}"
+    echo -e "=====================================================${NC}"
     detect_distro
-    detect_interface
+    echo -e "${YELLOW}Distribution: ${BOLD}$DISTRO $DISTRO_VERSION${NC}"
+    echo -e "${YELLOW}Interface: ${BOLD}${NETWORK_INTERFACE:-unknown}${NC}"
 
-    local kernel_ver ram_info swap_info live_mtu live_qdisc live_cc default_qd tfo_val
-    local live_dns ipv4_addr ipv6_addr ipv6_sys fw_status icmp_status tz_now active_profiles
-
-    kernel_ver=$(uname -r)
-    ram_info=$(free -h 2>/dev/null | awk '/^Mem:/ {print $3 " / " $2}')
-    swap_info=$(free -h 2>/dev/null | awk '/^Swap:/ {print $3 " / " $2}')
-
-    if [[ -n "$NETWORK_INTERFACE" ]]; then
-        live_mtu=$(cat "/sys/class/net/$NETWORK_INTERFACE/mtu" 2>/dev/null || echo "unknown")
-        CURRENT_MTU="${live_mtu:-$CURRENT_MTU}"
-        live_qdisc=$(tc qdisc show dev "$NETWORK_INTERFACE" 2>/dev/null | awk 'NR==1 {print $2}')
-        ipv4_addr=$(ip -4 -o addr show dev "$NETWORK_INTERFACE" scope global 2>/dev/null | awk '{print $4; exit}')
-        ipv6_addr=$(ip -6 -o addr show dev "$NETWORK_INTERFACE" scope global 2>/dev/null | awk '{print $4; exit}')
+    local live_mtu
+    live_mtu=$(cat "/sys/class/net/$NETWORK_INTERFACE/mtu" 2>/dev/null || echo "unknown")
+    if [[ "$live_mtu" != "unknown" && "$live_mtu" != "$CURRENT_MTU" ]]; then
+        echo -e "${YELLOW}Current MTU: ${BOLD}$live_mtu${NC} ${YELLOW}(saved config says $CURRENT_MTU - out of sync)${NC}"
+        CURRENT_MTU=$live_mtu
     else
-        live_mtu="unknown"
-        live_qdisc="unknown"
+        echo -e "${YELLOW}Current MTU: ${BOLD}$live_mtu${NC}"
     fi
 
-    live_cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo "unknown")
-    default_qd=$(sysctl -n net.core.default_qdisc 2>/dev/null || echo "unknown")
-    tfo_val=$(sysctl -n net.ipv4.tcp_fastopen 2>/dev/null || echo "0")
-    live_dns=$(_get_live_dns)
-    tz_now=$(timedatectl show -p Timezone --value 2>/dev/null || cat /etc/timezone 2>/dev/null || date +%Z)
+    CURRENT_DNS=$(_get_live_dns)
+    echo -e "${YELLOW}Current DNS: ${BOLD}$CURRENT_DNS${NC}"
 
-    # Accurate Firewall check (fixes UFW "inactive" matching "active")
+    local bbr_status
+    bbr_status=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)
+    if [[ "$bbr_status" == "bbr" ]]; then
+        echo -e "${YELLOW}BBR Status: ${GREEN}Enabled${NC}"
+    else
+        echo -e "${YELLOW}BBR Status: ${RED}Disabled (${bbr_status:-unknown})${NC}"
+    fi
+
     if command -v ufw >/dev/null 2>&1; then
-        local ufw_st
-        ufw_st=$(ufw status 2>/dev/null | awk '/^Status:/ {print $2}')
-        if [[ "$ufw_st" == "active" ]]; then
-            fw_status="${GREEN}UFW Active${NC}"
-        else
-            fw_status="${YELLOW}UFW Inactive${NC}"
-        fi
+        local fw_status
+        fw_status=$(ufw status 2>/dev/null | awk '/^Status:/ {print $2; exit}')
+        echo -e "${YELLOW}Firewall Status: ${BOLD}${fw_status:-inactive}${NC}"
     elif command -v firewall-cmd >/dev/null 2>&1; then
-        local fcmd_st
-        fcmd_st=$(firewall-cmd --state 2>/dev/null || echo "not running")
-        if [[ "$fcmd_st" == "running" ]]; then
-            fw_status="${GREEN}Firewalld Running${NC}"
-        else
-            fw_status="${YELLOW}Firewalld Stopped${NC}"
-        fi
+        local fw_status
+        fw_status=$(firewall-cmd --state 2>/dev/null)
+        echo -e "${YELLOW}Firewall Status: ${BOLD}${fw_status:-unknown}${NC}"
     else
-        fw_status="${YELLOW}Not Detected${NC}"
+        echo -e "${YELLOW}Firewall Status: ${BOLD}Not detected${NC}"
     fi
 
-    # Accurate ICMP check (sysctl + iptables)
-    local icmp_sys
-    icmp_sys=$(sysctl -n net.ipv4.icmp_echo_ignore_all 2>/dev/null || echo 0)
-    if [[ "$icmp_sys" == "1" ]] || iptables -L INPUT -n 2>/dev/null | grep -Eq 'icmp.*(DROP|REJECT)|(DROP|REJECT).*icmp'; then
-        icmp_status="${RED}Blocked${NC}"
+    if command -v iptables >/dev/null 2>&1 && \
+       iptables -L INPUT -n 2>/dev/null | awk '$1=="DROP" && $2=="icmp" {found=1} END{exit !found}'; then
+        echo -e "${YELLOW}ICMP Ping: ${RED}Blocked${NC}"
     else
-        icmp_status="${GREEN}Allowed${NC}"
+        echo -e "${YELLOW}ICMP Ping: ${GREEN}Allowed${NC}"
     fi
 
-    # Accurate IPv6 check (all + interface + global address)
-    local ipv6_all ipv6_if
-    ipv6_all=$(sysctl -n net.ipv6.conf.all.disable_ipv6 2>/dev/null || echo "1")
-    ipv6_if="0"
-    [[ -n "$NETWORK_INTERFACE" ]] && ipv6_if=$(sysctl -n "net.ipv6.conf.${NETWORK_INTERFACE}.disable_ipv6" 2>/dev/null || echo "$ipv6_all")
-    if [[ "$ipv6_all" == "1" || "$ipv6_if" == "1" ]]; then
-        ipv6_sys="${RED}Disabled${NC}"
-    elif [[ -n "$ipv6_addr" ]]; then
-        ipv6_sys="${GREEN}Enabled${NC} (${ipv6_addr})"
+    local ipv6_status
+    ipv6_status=$(sysctl -n net.ipv6.conf.all.disable_ipv6 2>/dev/null)
+    if [ "$ipv6_status" == "1" ]; then
+        echo -e "${YELLOW}IPv6: ${RED}Disabled${NC}"
     else
-        ipv6_sys="${YELLOW}Enabled (No Global Addr)${NC}"
+        echo -e "${YELLOW}IPv6: ${GREEN}Enabled${NC}"
     fi
-
-    # Active netopt sysctl profiles
-    shopt -s nullglob
-    local prof_files=("${SYSCTL_D_DIR}/"*"-netopt-"*.conf)
-    shopt -u nullglob
-    if [ ${#prof_files[@]} -gt 0 ]; then
-        active_profiles=$(for f in "${prof_files[@]}"; do basename "$f" .conf | sed -E 's/^[0-9]+-netopt-//'; done | paste -sd ', ' -)
-    else
-        active_profiles="None"
-    fi
-
-    echo -e "${BLUE}${BOLD}============================================================${NC}"
-    echo -e "${CYAN}${BOLD}    ${SCRIPT_NAME} v${SCRIPT_VERSION} - ${AUTHOR}${NC}"
-    echo -e "${BLUE}${BOLD}============================================================${NC}"
-    echo -e "${YELLOW}OS / Kernel  :${NC} ${BOLD}${DISTRO} ${DISTRO_VERSION}${NC}  |  Kernel: ${BOLD}${kernel_ver}${NC}"
-    echo -e "${YELLOW}RAM / Swap   :${NC} ${BOLD}${ram_info:-?}${NC}  |  Swap: ${BOLD}${swap_info:-?}${NC}  |  TZ: ${BOLD}${tz_now}${NC}"
-    echo -e "${YELLOW}Interface    :${NC} ${BOLD}${NETWORK_INTERFACE:-Not found}${NC} (${ipv4_addr:-no IPv4})"
-    echo -e "${YELLOW}MTU / Qdisc  :${NC} MTU=${BOLD}${live_mtu}${NC}  |  Live Qdisc=${BOLD}${live_qdisc:-?}${NC} (Default: ${default_qd})"
-
-    if [[ "$live_cc" == "bbr" ]]; then
-        echo -e "${YELLOW}TCP Stack    :${NC} CC=${GREEN}${BOLD}bbr${NC}  |  TFO=${BOLD}${tfo_val}${NC}"
-    else
-        echo -e "${YELLOW}TCP Stack    :${NC} CC=${RED}${BOLD}${live_cc}${NC}  |  TFO=${BOLD}${tfo_val}${NC}"
-    fi
-
-    echo -e "${YELLOW}Live DNS     :${NC} ${BOLD}${live_dns}${NC}"
-    echo -e "${YELLOW}IPv6 Status  :${NC} ${ipv6_sys}"
-    echo -e "${YELLOW}Security     :${NC} Firewall: ${fw_status}  |  ICMP Ping: ${icmp_status}"
-    echo -e "${YELLOW}Active Tuners:${NC} ${CYAN}${active_profiles}${NC}"
 
     if command -v haproxy >/dev/null 2>&1; then
         if systemctl is-active --quiet haproxy 2>/dev/null; then
-            echo -e "${YELLOW}HAProxy      :${NC} ${GREEN}Active${NC}"
+            echo -e "${YELLOW}HAProxy: ${GREEN}Active${NC}"
         else
-            echo -e "${YELLOW}HAProxy      :${NC} ${YELLOW}Installed (Stopped)${NC}"
+            echo -e "${YELLOW}HAProxy: ${YELLOW}Installed (Not running)${NC}"
         fi
     fi
-    echo -e "${BLUE}${BOLD}============================================================${NC}"
+    echo
 }
 
-# ==============================================================
-# Validation & Connectivity Helpers
-# ==============================================================
+# Validates IPv4 (octets 0-255) and IPv6 (proper hex groups, at most one ::)
 validate_ip() {
     local ip="$1"
-    # Strict IPv4 check (0-255 per octet)
-    if [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
-        local IFS='.'
-        local -a octets=($ip)
-        for o in "${octets[@]}"; do
-            (( 10#$o >= 0 && 10#$o <= 255 )) || return 1
-        done
-        return 0
-    fi
-    # IPv6 validation
-    if [[ "$ip" =~ ^([0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4}$ ]] || [[ "$ip" == "::" ]] || [[ "$ip" == "::1" ]]; then
-        # Reject more than one '::'
-        local stripped="${ip//::/}"
-        if (( (${#ip} - ${#stripped}) <= 2 )); then
+    if [[ "$ip" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]]; then
+        local o1="${BASH_REMATCH[1]}" o2="${BASH_REMATCH[2]}" o3="${BASH_REMATCH[3]}" o4="${BASH_REMATCH[4]}"
+        if (( 10#$o1 <= 255 && 10#$o2 <= 255 && 10#$o3 <= 255 && 10#$o4 <= 255 )); then
             return 0
+        fi
+        return 1
+    fi
+    if [[ "$ip" == *:* ]] && [[ "$ip" =~ ^[0-9a-fA-F:]+$ ]]; then
+        # Reject triple colons or more than one "::" compression
+        [[ "$ip" == *:::* ]] && return 1
+        local stripped="${ip/::/}"
+        [[ "$stripped" == *::* ]] && return 1
+        [[ "$ip" == :[^:]* ]] && return 1
+        [[ "$ip" == *[^:]: ]] && return 1
+        local IFS=':'
+        local parts=($ip)
+        local p count=0
+        for p in "${parts[@]}"; do
+            [[ -z "$p" ]] && continue
+            [[ "${#p}" -gt 4 ]] && return 1
+            ((count++))
+        done
+        if [[ "$ip" == *::* ]]; then
+            (( count <= 7 )) && return 0
+        else
+            (( count == 8 )) && return 0
         fi
     fi
     return 1
@@ -331,6 +296,193 @@ validate_ip() {
 
 _test_connectivity() {
     ping -c 2 -W 3 1.1.1.1 >/dev/null 2>&1 || ping -c 2 -W 3 8.8.8.8 >/dev/null 2>&1
+}
+
+ping_mtu() {
+    read -p "Enter MTU size to test (576-9000, e.g., 1420): " test_mtu
+    if [[ "$test_mtu" =~ ^[0-9]+$ ]] && [ "$test_mtu" -ge 576 ] && [ "$test_mtu" -le 9000 ]; then
+        echo -e "${YELLOW}Testing ping with MTU=$test_mtu (payload $((test_mtu - 28)) bytes + 28 bytes IP/ICMP header)...${NC}"
+        ping -M do -s $((test_mtu - 28)) -c 4 -W 2 1.1.1.1
+    else
+        echo -e "${RED}Invalid MTU value! Enter a number between 576 and 9000.${NC}"
+    fi
+}
+
+speed_test() {
+    echo -e "\n${YELLOW}Running Network Speed Test...${NC}"
+    print_separator
+    echo -e "${BLUE}Testing Latency...${NC}"
+    local targets=("8.8.8.8" "1.1.1.1" "4.2.2.4")
+    local t res
+    for t in "${targets[@]}"; do
+        echo -n "Ping $t: "
+        res=$(ping -c 2 -W 2 "$t" 2>/dev/null | awk -F'/' '/min\/avg\/max/ {print $5" ms"}')
+        echo "${res:-Timeout}"
+    done
+    if command -v dig >/dev/null 2>&1; then
+        echo -e "\n${BLUE}Testing DNS Resolution Speed...${NC}"
+        local dns=("8.8.8.8" "1.1.1.1" "208.67.222.222")
+        local d qtime
+        for d in "${dns[@]}"; do
+            echo -n "DNS $d: "
+            qtime=$(dig google.com @"$d" +stats +time=2 +tries=1 2>/dev/null | awk '/Query time:/ {print $4" ms"}')
+            echo "${qtime:-Failed}"
+        done
+    fi
+    echo -e "\n${BLUE}Testing Download Speed...${NC}"
+    if command -v curl >/dev/null 2>&1; then
+        local urls=("https://speed.hetzner.de/100MB.bin" "https://speed.cloudflare.com/__down?bytes=25000000")
+        local u speed mbps
+        for u in "${urls[@]}"; do
+            echo -n "Testing $u: "
+            speed=$(curl -fsSL -o /dev/null -w "%{speed_download}" --connect-timeout 5 -m 12 "$u" 2>/dev/null)
+            if [ -n "$speed" ] && awk -v s="$speed" 'BEGIN{exit !(s > 0)}' 2>/dev/null; then
+                mbps=$(awk -v s="$speed" 'BEGIN{printf "%.2f", s / 125000}')
+                echo "${mbps} Mbps"
+                break
+            else
+                echo "Failed"
+            fi
+        done
+    else
+        echo -e "${YELLOW}Curl not available${NC}"
+    fi
+    echo -e "\n${BLUE}Interface Statistics ($NETWORK_INTERFACE):${NC}"
+    local rx_bytes tx_bytes
+    rx_bytes=$(cat "/sys/class/net/$NETWORK_INTERFACE/statistics/rx_bytes" 2>/dev/null || echo 0)
+    tx_bytes=$(cat "/sys/class/net/$NETWORK_INTERFACE/statistics/tx_bytes" 2>/dev/null || echo 0)
+    awk -v rx="$rx_bytes" -v tx="$tx_bytes" 'BEGIN {
+        printf "Received: %s bytes (%.2f MB), Transmitted: %s bytes (%.2f MB)\n", rx, rx/1048576, tx, tx/1048576
+    }'
+    print_separator
+    echo -e "${GREEN}Speed test completed!${NC}"
+}
+
+_clear_mtu_cron() {
+    local target_if="$1"
+    if command -v crontab >/dev/null 2>&1; then
+        local existing
+        existing=$(crontab -l 2>/dev/null || true)
+        if echo "$existing" | grep -qE "@reboot.*ip link set mtu .* dev ${target_if}([[:space:]]|$)"; then
+            echo "$existing" | grep -vE "@reboot.*ip link set mtu .* dev ${target_if}([[:space:]]|$)" | crontab -
+        fi
+    fi
+}
+
+configure_mtu() {
+    local new_mtu=$1
+    local old_mtu
+    old_mtu=$(cat "/sys/class/net/$NETWORK_INTERFACE/mtu" 2>/dev/null || echo "$DEFAULT_MTU")
+    if [[ ! "$new_mtu" =~ ^[0-9]+$ ]] || [ "$new_mtu" -lt 576 ] || [ "$new_mtu" -gt 9000 ]; then
+        echo -e "${RED}Invalid MTU (576-9000).${NC}"; return 1
+    fi
+    if ! ip link set dev "$NETWORK_INTERFACE" mtu "$new_mtu"; then
+        echo -e "${RED}Failed to set temporary MTU!${NC}"; return 1
+    fi
+    if ! _test_connectivity; then
+        echo -e "${RED}Connectivity failed, rolling back MTU to $old_mtu...${NC}"
+        ip link set dev "$NETWORK_INTERFACE" mtu "$old_mtu"
+        return 1
+    fi
+    local config_applied=false
+
+    if [[ -d /etc/netplan ]] && command -v netplan >/dev/null 2>&1; then
+        local f backup_f
+        f=$(grep -l "${NETWORK_INTERFACE}:" /etc/netplan/*.yaml 2>/dev/null | head -n1)
+        [ -z "$f" ] && f=$(ls /etc/netplan/*.yaml 2>/dev/null | head -n1)
+        if [ -f "$f" ]; then
+            backup_f="$f.backup.$(date +%Y%m%d_%H%M%S)"
+            cp "$f" "$backup_f"
+            if grep -qE "^[[:space:]]*${NETWORK_INTERFACE}:" "$f"; then
+                local indent
+                indent=$(awk -v iface="${NETWORK_INTERFACE}:" '
+                    $0 ~ "^[[:space:]]*"iface {
+                        match($0, /^[[:space:]]*/);
+                        print substr($0, 1, RLENGTH) "  ";
+                        exit
+                    }' "$f")
+                awk -v iface="${NETWORK_INTERFACE}:" -v mtu="$new_mtu" -v ind="$indent" '
+                    BEGIN { in_if=0; done_mtu=0 }
+                    $0 ~ "^[[:space:]]*"iface {
+                        in_if=1; done_mtu=0; print; next
+                    }
+                    in_if && /^[[:space:]]*mtu:/ {
+                        print ind "mtu: " mtu; done_mtu=1; next
+                    }
+                    in_if && /^[^[:space:]]/ {
+                        if (!done_mtu) print ind "mtu: " mtu;
+                        in_if=0
+                    }
+                    { print }
+                    END { if (in_if && !done_mtu) print ind "mtu: " mtu }
+                ' "$backup_f" > "$f"
+                if netplan generate >/dev/null 2>&1 && netplan apply >/dev/null 2>&1; then
+                    config_applied=true
+                else
+                    cp "$backup_f" "$f"
+                    echo -e "${YELLOW}Netplan validation failed; restored original YAML.${NC}"
+                fi
+            fi
+        fi
+    fi
+
+    if [ "$config_applied" = false ] && command -v nmcli >/dev/null 2>&1 && \
+       (systemctl is-active --quiet NetworkManager 2>/dev/null || pgrep -x NetworkManager >/dev/null); then
+        local con_name
+        con_name=$(nmcli -t -f GENERAL.CONNECTION dev show "$NETWORK_INTERFACE" 2>/dev/null | cut -d: -f2-)
+        if [[ -n "$con_name" && "$con_name" != "--" ]]; then
+            nmcli con mod "$con_name" 802-3-ethernet.mtu "$new_mtu" 2>/dev/null || true
+            nmcli con up "$con_name" >/dev/null 2>&1 && config_applied=true
+        fi
+    fi
+
+    if [ "$config_applied" = false ] && [[ -f /etc/network/interfaces ]]; then
+        cp /etc/network/interfaces "/etc/network/interfaces.backup.$(date +%Y%m%d_%H%M%S)"
+        if grep -qE "^[[:space:]]*mtu[[:space:]]+" /etc/network/interfaces; then
+            sed -i -E "s/^[[:space:]]*mtu[[:space:]]+.*/    mtu $new_mtu/" /etc/network/interfaces
+        else
+            sed -i "/iface $NETWORK_INTERFACE inet/a\    mtu $new_mtu" /etc/network/interfaces
+        fi
+        systemctl restart networking >/dev/null 2>&1 && config_applied=true
+    fi
+
+    _clear_mtu_cron "$NETWORK_INTERFACE"
+
+    if [ "$config_applied" = false ]; then
+        echo -e "${YELLOW}Permanent MTU not set, only runtime.${NC}"
+    fi
+
+    CURRENT_MTU=$new_mtu
+    save_config
+    echo -e "${GREEN}MTU set to $new_mtu${NC}"
+}
+
+# ========== Hetzner MTU fixer ==========
+hetzner_mtu_fixer() {
+    local target_if="eth0"
+    if ! ip link show "$target_if" >/dev/null 2>&1; then
+        echo -e "${YELLOW}No eth0 on this box, using the detected default interface instead: $NETWORK_INTERFACE${NC}"
+        target_if="$NETWORK_INTERFACE"
+    fi
+    echo -e "${YELLOW}Running: ip link set dev $target_if mtu 1500${NC}"
+    if ip link set dev "$target_if" mtu 1500; then
+        echo -e "${GREEN}MTU set to 1500 on $target_if.${NC}"
+    else
+        echo -e "${RED}Failed to set MTU on $target_if.${NC}"
+        return 1
+    fi
+    _clear_mtu_cron "$target_if"
+    if [[ "$target_if" == "$NETWORK_INTERFACE" ]]; then
+        CURRENT_MTU=1500
+        save_config
+    fi
+    read -p "Also persist 1500 across reboots (netplan/NetworkManager)? (y/n): " p
+    if [[ "$p" =~ ^[Yy]$ ]]; then
+        local saved_if="$NETWORK_INTERFACE"
+        NETWORK_INTERFACE="$target_if"
+        configure_mtu 1500
+        NETWORK_INTERFACE="$saved_if"
+    fi
 }
 
 _dns_reachable() {
@@ -343,257 +495,347 @@ _dns_reachable() {
         timeout 3 nslookup example.com "$server" >/dev/null 2>&1
         return $?
     fi
-    if [[ "$server" != *:* ]]; then
-        timeout 2 bash -c "exec 3<>/dev/tcp/${server}/53" 2>/dev/null
+    if command -v host >/dev/null 2>&1; then
+        timeout 3 host -W 2 example.com "$server" >/dev/null 2>&1
         return $?
     fi
-    return 1
+    local plain="${server%%%*}"
+    timeout 2 bash -c "exec 3<>/dev/tcp/$plain/53" 2>/dev/null
+    return $?
 }
 
-_remove_mtu_cron_and_service() {
-    local target_if="$1"
-    if command -v crontab >/dev/null 2>&1; then
-        local current_cron
-        current_cron=$(crontab -l 2>/dev/null || true)
-        if echo "$current_cron" | grep -qE "link set.*mtu.*dev[[:space:]]+${target_if}|link set dev[[:space:]]+${target_if}.*mtu"; then
-            echo "$current_cron" | grep -vE "link set.*mtu.*dev[[:space:]]+${target_if}|link set dev[[:space:]]+${target_if}.*mtu" | crontab - 2>/dev/null || true
-        fi
-    fi
-    if [[ -f /etc/systemd/system/netopt-mtu.service ]]; then
-        systemctl disable --now netopt-mtu.service 2>/dev/null || true
-        rm -f /etc/systemd/system/netopt-mtu.service
-        systemctl daemon-reload 2>/dev/null || true
-    fi
-}
-
-# ==============================================================
-# 1) Install BBR Optimization (BBR + fq, RAM-scaled)
-# ==============================================================
-install_bbr() {
-    echo -e "\n${YELLOW}Installing BBR Optimization (BBR + fq, RAM-aware)...${NC}"
+# ================== DNS Configuration (supports IPv4 & IPv6) ==================
+configure_dns() {
+    echo -e "\n${YELLOW}DNS Configuration (supports IPv4 and IPv6)${NC}"
     print_separator
 
-    modprobe tcp_bbr 2>/dev/null || true
-    modprobe sch_fq 2>/dev/null || true
-    if ! sysctl net.ipv4.tcp_available_congestion_control 2>/dev/null | grep -qw bbr; then
-        echo -e "${RED}Kernel does not support BBR (tcp_bbr unavailable). Aborting.${NC}"
+    echo -e "${BLUE}Enter the DNS servers you want to use (IPv4 or IPv6):${NC}"
+    read -p "Primary DNS: " dns1
+    local dns1_base="${dns1%%%*}"
+    if ! validate_ip "$dns1_base"; then
+        echo -e "${RED}Invalid IP address!${NC}"
         return 1
     fi
 
-    # Remove conflicting fq_codel profile
-    sysctl_unpersist "fqcodel"
+    read -p "Secondary DNS (optional, press Enter to skip): " dns2
+    local dns2_base=""
+    [ -n "$dns2" ] && dns2_base="${dns2%%%*}"
 
-    local ram_mb max_buf somax syn_bl netdev_bl tw_buckets
-    ram_mb=$(_get_ram_mb)
-    if (( ram_mb <= 1536 )); then
-        max_buf=16777216; somax=16384; syn_bl=8192; netdev_bl=5000; tw_buckets=131072
-    elif (( ram_mb <= 4096 )); then
-        max_buf=33554432; somax=32768; syn_bl=16384; netdev_bl=16384; tw_buckets=262144
-    else
-        max_buf=67108864; somax=65535; syn_bl=32768; netdev_bl=32768; tw_buckets=524288
+    local new_dns=("$dns1")
+    if [ -n "$dns2" ]; then
+        if validate_ip "$dns2_base"; then
+            new_dns+=("$dns2")
+        else
+            echo -e "${RED}Invalid secondary DNS IP, ignoring it.${NC}"
+        fi
     fi
 
+    local i d
+    for i in "${!new_dns[@]}"; do
+        d="${new_dns[$i]}"
+        if [[ "$d" =~ ^[fF][eE][89aAbB][0-9a-fA-F]: ]] && [[ "$d" != *%* ]]; then
+            new_dns[$i]="${d}%${NETWORK_INTERFACE}"
+            echo -e "${YELLOW}Link-local address needs an interface scope, using: ${new_dns[$i]}${NC}"
+        fi
+    done
+
+    local resolv_bak=""
+    if _detect_systemd_resolved; then
+        echo -e "${YELLOW}systemd-resolved detected - configuring via resolvectl.${NC}"
+        if resolvectl dns "$NETWORK_INTERFACE" "${new_dns[@]}" && \
+           resolvectl domain "$NETWORK_INTERFACE" '~.'; then
+            echo -e "${GREEN}resolvectl accepted the new servers.${NC}"
+        else
+            echo -e "${RED}resolvectl rejected the servers. Nothing changed.${NC}"
+            return 1
+        fi
+    else
+        echo -e "${YELLOW}systemd-resolved not active - writing /etc/resolv.conf directly.${NC}"
+        if [ -L /etc/resolv.conf ]; then
+            echo -e "${YELLOW}Note: /etc/resolv.conf is a symlink and will be replaced with a plain file.${NC}"
+        fi
+        if [ -f /etc/resolv.conf ]; then
+            resolv_bak=$(mktemp)
+            cp -a /etc/resolv.conf "$resolv_bak" 2>/dev/null || true
+        fi
+        chattr -i /etc/resolv.conf 2>/dev/null || true
+        rm -f /etc/resolv.conf
+        cat > /etc/resolv.conf <<EOF
+# Generated by $SCRIPT_NAME
+# $(date)
+EOF
+        for d in "${new_dns[@]}"; do
+            echo "nameserver $d" >> /etc/resolv.conf
+        done
+        cat >> /etc/resolv.conf <<EOF
+options rotate timeout:2 attempts:3
+options single-request-reopen
+EOF
+    fi
+
+    echo -e "${YELLOW}Testing the new servers before committing...${NC}"
+    local reachable=0
+    for d in "${new_dns[@]}"; do
+        if _dns_reachable "$d"; then
+            reachable=1
+            echo -e "${GREEN}  $d: OK${NC}"
+        else
+            echo -e "${RED}  $d: no response${NC}"
+        fi
+    done
+
+    if [[ "$reachable" -eq 0 ]]; then
+        echo -e "${RED}None of the entered DNS servers responded - rolling back so DNS doesn't break.${NC}"
+        if _detect_systemd_resolved; then
+            resolvectl revert "$NETWORK_INTERFACE" 2>/dev/null
+        elif [[ -n "$resolv_bak" && -f "$resolv_bak" ]]; then
+            cp -a "$resolv_bak" /etc/resolv.conf
+            rm -f "$resolv_bak"
+        else
+            reset_dns
+        fi
+        return 1
+    fi
+
+    [ -n "$resolv_bak" ] && rm -f "$resolv_bak"
+
+    if _detect_systemd_resolved; then
+        _resolved_persist_dns "${new_dns[@]}"
+    else
+        chattr +i /etc/resolv.conf 2>/dev/null || \
+            echo -e "${YELLOW}Warning: could not set resolv.conf immutable (chattr +i).${NC}"
+    fi
+
+    DNS_SERVERS=("${new_dns[@]}")
+    CURRENT_DNS=$(_get_live_dns)
+    save_config
+
+    echo -e "\n${GREEN}DNS updated successfully.${NC}"
+    echo -e "${GREEN}Current DNS servers: ${DNS_SERVERS[*]}${NC}"
+}
+
+reset_dns() {
+    echo -e "${YELLOW}Resetting DNS to default...${NC}"
+    _resolved_unpersist_dns
+    if _detect_systemd_resolved; then
+        resolvectl revert "$NETWORK_INTERFACE" 2>/dev/null
+        resolvectl dns "$NETWORK_INTERFACE" 8.8.8.8 8.8.4.4 2>/dev/null
+    else
+        chattr -i /etc/resolv.conf 2>/dev/null || true
+        cat > /etc/resolv.conf <<EOF
+# $SCRIPT_NAME - Default DNS
+nameserver 8.8.8.8
+nameserver 8.8.4.4
+EOF
+    fi
+    DNS_SERVERS=("8.8.8.8" "8.8.4.4")
+    CURRENT_DNS=$(_get_live_dns)
+    save_config
+    echo -e "${GREEN}DNS reset to default (Google DNS)${NC}"
+}
+
+# ========== Full DNS reset (systemd-resolved) ==========
+reset_full_dns() {
+    echo -e "${YELLOW}Full DNS reset via systemd-resolved...${NC}"
+    print_separator
+    if ! command -v systemctl >/dev/null 2>&1 || ! systemctl list-unit-files 2>/dev/null | grep -q systemd-resolved; then
+        echo -e "${RED}systemd-resolved isn't present on this system - nothing to restart.${NC}"
+        echo -e "${YELLOW}Use 'Configure DNS' or 'Show Current DNS' instead.${NC}"
+        return 1
+    fi
+    systemctl restart systemd-resolved
+    if command -v resolvectl >/dev/null 2>&1; then
+        resolvectl flush-caches
+        resolvectl status
+    fi
+}
+
+show_dns() {
+    echo -e "\n${YELLOW}Current DNS Configuration:${NC}"
+    print_separator
+    echo -e "${BOLD}/etc/resolv.conf:${NC}"
+    if [ -f /etc/resolv.conf ]; then
+        while IFS= read -r line; do
+            echo "  $line"
+        done < /etc/resolv.conf
+    else
+        echo -e "  ${RED}File not found${NC}"
+    fi
+
+    print_separator
+    echo -e "${BOLD}DNS Service Status:${NC}"
+    local services=("systemd-resolved" "NetworkManager" "dnsmasq" "unbound" "bind9")
+    local svc
+    for svc in "${services[@]}"; do
+        if systemctl is-active --quiet "$svc" 2>/dev/null; then
+            echo -e "  $svc: ${GREEN}Active${NC}"
+        elif systemctl is-enabled --quiet "$svc" 2>/dev/null; then
+            echo -e "  $svc: ${YELLOW}Enabled (not running)${NC}"
+        else
+            echo -e "  $svc: ${RED}Inactive${NC}"
+        fi
+    done
+
+    if _detect_systemd_resolved; then
+        print_separator
+        echo -e "${BOLD}resolvectl status for $NETWORK_INTERFACE:${NC}"
+        resolvectl status "$NETWORK_INTERFACE" 2>/dev/null
+    fi
+
+    print_separator
+    echo -e "${BOLD}Configured DNS Servers:${NC}"
+    local dns
+    for dns in "${DNS_SERVERS[@]}"; do
+        echo "  $dns"
+    done
+}
+
+# ========== BBR (Stable TCP Profile) ==========
+install_bbr() {
+    echo -e "${YELLOW}Installing/optimizing BBR for stable TCP...${NC}"
+    print_separator
+
+    if ! sysctl net.ipv4.tcp_available_congestion_control 2>/dev/null | grep -qw bbr; then
+        modprobe tcp_bbr 2>/dev/null
+    fi
+    if ! sysctl net.ipv4.tcp_available_congestion_control 2>/dev/null | grep -qw bbr; then
+        echo -e "${RED}This kernel doesn't support BBR (tcp_bbr module unavailable). Aborting.${NC}"
+        return 1
+    fi
+
+    # Remove conflicting fq_codel drop-in so alphabetical order doesn't override fq
+    sysctl_unpersist "fqcodel"
+
     local content
-    content=$(cat <<EOT
+    content=$(cat <<'EOT'
 net.ipv4.tcp_congestion_control = bbr
 net.core.default_qdisc = fq
 net.ipv4.tcp_slow_start_after_idle = 0
 net.ipv4.tcp_notsent_lowat = 131072
-net.ipv4.tcp_ecn = 2
 net.ipv4.tcp_timestamps = 1
+net.ipv4.tcp_no_metrics_save = 1
+net.ipv4.tcp_ecn = 2
 net.ipv4.tcp_window_scaling = 1
 net.ipv4.tcp_sack = 1
+net.ipv4.tcp_dsack = 1
 net.ipv4.tcp_moderate_rcvbuf = 1
 net.ipv4.tcp_mtu_probing = 1
 net.ipv4.tcp_base_mss = 1024
 net.ipv4.tcp_fastopen = 3
 net.ipv4.tcp_keepalive_time = 300
-net.ipv4.tcp_keepalive_intvl = 30
-net.ipv4.tcp_keepalive_probes = 6
-net.core.somaxconn = ${somax}
-net.ipv4.tcp_max_syn_backlog = ${syn_bl}
-net.core.netdev_max_backlog = ${netdev_bl}
-net.ipv4.tcp_max_tw_buckets = ${tw_buckets}
+net.ipv4.tcp_keepalive_intvl = 60
+net.ipv4.tcp_keepalive_probes = 10
+net.core.somaxconn = 65535
+net.ipv4.tcp_max_syn_backlog = 16384
+net.core.netdev_max_backlog = 16384
+net.ipv4.tcp_max_tw_buckets = 200000
 net.ipv4.tcp_tw_reuse = 1
 net.ipv4.tcp_fin_timeout = 20
-net.ipv4.tcp_rmem = 4096 131072 ${max_buf}
-net.ipv4.tcp_wmem = 4096 65536 ${max_buf}
-net.core.rmem_max = ${max_buf}
-net.core.wmem_max = ${max_buf}
+net.ipv4.tcp_rmem = 4096 87380 16777216
+net.ipv4.tcp_wmem = 4096 65536 16777216
+net.core.rmem_max = 16777216
+net.core.wmem_max = 16777216
 EOT
 )
-    sysctl_persist "93" "bbr" "$content"
-    [[ -n "$NETWORK_INTERFACE" ]] && tc qdisc replace dev "$NETWORK_INTERFACE" root fq 2>/dev/null || true
+    sysctl_persist "bbr" "$content"
+    command -v tc >/dev/null 2>&1 && tc qdisc replace dev "$NETWORK_INTERFACE" root fq 2>/dev/null
 
     local cc qd
     cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)
     qd=$(sysctl -n net.core.default_qdisc 2>/dev/null)
-    echo -e "${GREEN}BBR profile applied (RAM tier: ${ram_mb}MB | max_buf: $((max_buf/1048576))MB).${NC}"
-    echo -e "${GREEN}Active: congestion_control=${cc} | default_qdisc=${qd}${NC}"
-}
-
-# ==============================================================
-# 2) BBR + fq_codel (High-Throughput / Anti-Bufferbloat, RAM-aware)
-# ==============================================================
-bbr_fq_codel() {
-    echo -e "\n${YELLOW}Applying BBR + fq_codel High-Throughput Profile (RAM-aware)...${NC}"
-    print_separator
-
-    modprobe tcp_bbr 2>/dev/null || true
-    modprobe sch_fq_codel 2>/dev/null || true
-    modprobe nf_conntrack 2>/dev/null || true
-    if ! sysctl net.ipv4.tcp_available_congestion_control 2>/dev/null | grep -qw bbr; then
-        echo -e "${RED}Kernel does not support BBR. Aborting.${NC}"
-        return 1
-    fi
-
-    # Remove conflicting plain-BBR profile
-    sysctl_unpersist "bbr"
-
-    local ram_mb pages max_buf ct_max ct_hash somax
-    ram_mb=$(_get_ram_mb)
-    pages=$(_get_ram_pages)
-
-    local tcp_min=$(( pages * 10 / 100 ))
-    local tcp_press=$(( pages * 18 / 100 ))
-    local tcp_max=$(( pages * 25 / 100 ))
-
-    if (( ram_mb <= 1536 )); then
-        max_buf=16777216; ct_max=131072; ct_hash=32768; somax=16384
-    elif (( ram_mb <= 4096 )); then
-        max_buf=33554432; ct_max=262144; ct_hash=65536; somax=32768
+    if [[ "$cc" == "bbr" ]]; then
+        echo -e "${GREEN}BBR active now. congestion_control=$cc  default_qdisc=$qd${NC}"
     else
-        max_buf=67108864; ct_max=524288; ct_hash=131072; somax=65535
+        echo -e "${YELLOW}Sysctl applied but congestion_control currently reports: $cc${NC}"
     fi
-
-    if [ -w /sys/module/nf_conntrack/parameters/hashsize ]; then
-        echo "$ct_hash" > /sys/module/nf_conntrack/parameters/hashsize 2>/dev/null || true
-    fi
-
-    local content
-    content=$(cat <<EOT
-net.ipv4.tcp_congestion_control = bbr
-net.core.default_qdisc = fq_codel
-net.ipv4.tcp_rmem = 4096 131072 ${max_buf}
-net.ipv4.tcp_wmem = 4096 65536 ${max_buf}
-net.core.rmem_max = ${max_buf}
-net.core.wmem_max = ${max_buf}
-net.ipv4.tcp_mem = ${tcp_min} ${tcp_press} ${tcp_max}
-net.netfilter.nf_conntrack_max = ${ct_max}
-net.ipv4.ip_local_port_range = 10240 65535
-net.core.somaxconn = ${somax}
-net.ipv4.tcp_max_syn_backlog = ${somax}
-net.ipv4.tcp_slow_start_after_idle = 0
-net.ipv4.tcp_timestamps = 1
-net.ipv4.tcp_mtu_probing = 1
-fs.file-max = 2097152
-EOT
-)
-    sysctl_persist "93" "fqcodel" "$content"
-    [[ -n "$NETWORK_INTERFACE" ]] && tc qdisc replace dev "$NETWORK_INTERFACE" root fq_codel 2>/dev/null || true
-
-    if ! grep -q "# netopt soft nofile" /etc/security/limits.conf 2>/dev/null; then
-        cat >> /etc/security/limits.conf <<EOT
-# netopt soft nofile - start
-* soft nofile 1048576
-* hard nofile 1048576
-root soft nofile 1048576
-root hard nofile 1048576
-# netopt soft nofile - end
-EOT
-    fi
-    echo -e "${GREEN}BBR + fq_codel applied (RAM tier: ${ram_mb}MB | conntrack_max=${ct_max} | max_buf=$((max_buf/1048576))MB).${NC}"
+    echo -e "${YELLOW}Note: uses fq qdisc (recommended pairing for accurate BBR packet pacing).${NC}"
 }
 
-# ==============================================================
-# 3) Uninstall BBR (Cleans both BBR & BBR+fq_codel)
-# ==============================================================
 uninstall_bbr() {
-    echo -e "\n${YELLOW}Uninstalling BBR profiles and restoring cubic...${NC}"
+    echo -e "${YELLOW}Uninstalling BBR and restoring previous settings...${NC}"
     print_separator
 
     sysctl_unpersist "bbr"
     sysctl_unpersist "fqcodel"
 
-    if grep -q "# BBR Optimization - Added by $SCRIPT_NAME" /etc/sysctl.conf 2>/dev/null; then
-        sed -i "/# BBR Optimization - Added by $SCRIPT_NAME/,/net.core.wmem_max=/d" /etc/sysctl.conf
+    local backup
+    backup=$(ls -1t /etc/sysctl.conf.backup.* 2>/dev/null | head -n1)
+    if [ -n "$backup" ]; then
+        echo -e "${YELLOW}Restoring legacy backup file: $backup${NC}"
+        cp "$backup" /etc/sysctl.conf
+    elif grep -q "# BBR Optimization - Added by $SCRIPT_NAME" /etc/sysctl.conf 2>/dev/null; then
+        sed -i "/# BBR Optimization - Added by $SCRIPT_NAME/,/net.core.wmem_max=16777216/d" /etc/sysctl.conf
+        echo -e "${YELLOW}Removed legacy BBR block from /etc/sysctl.conf${NC}"
     fi
-    sed -i '/# netopt soft nofile - start/,/# netopt soft nofile - end/d' /etc/security/limits.conf 2>/dev/null || true
 
     sysctl -w net.ipv4.tcp_congestion_control=cubic >/dev/null 2>&1 || true
+    command -v tc >/dev/null 2>&1 && tc qdisc replace dev "$NETWORK_INTERFACE" root fq_codel 2>/dev/null
     sysctl -w net.core.default_qdisc=fq_codel >/dev/null 2>&1 || true
-    [[ -n "$NETWORK_INTERFACE" ]] && tc qdisc replace dev "$NETWORK_INTERFACE" root fq_codel 2>/dev/null || true
     sysctl --system >/dev/null 2>&1 || true
 
     local cc
     cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)
-    echo -e "${GREEN}BBR removed. Current congestion control: ${cc}${NC}"
+    echo -e "${GREEN}Current congestion control: ${cc}${NC}"
+    echo -e "${GREEN}BBR uninstall / rollback completed.${NC}"
 }
 
-# ==============================================================
-# 4) UDP Packet-Loss / Drop Optimizer (RAM-aware)
-# ==============================================================
+# ========== UDP packet-loss / drop optimizer ==========
 udp_optimizer() {
-    echo -e "\n${YELLOW}UDP Packet-Loss / Drop Optimizer (RAM-aware)${NC}"
+    echo -e "${YELLOW}UDP packet-loss / drop optimizer${NC}"
     print_separator
-    echo -e "${BLUE}Tunes kernel UDP memory thresholds, socket buffers, NAPI budget, and NIC RX ring${NC}"
-    echo -e "${BLUE}to reduce OS-level UDP packet drops (WireGuard / QUIC / Hysteria / UDP tunnels).${NC}"
+    echo -e "${BLUE}Heads up: BBR is a TCP-only congestion-control algorithm - the kernel has${NC}"
+    echo -e "${BLUE}no equivalent for UDP. What actually cuts UDP packet loss/drops at the OS${NC}"
+    echo -e "${BLUE}layer is larger socket buffers, RAM-scaled UDP memory limits, and higher${NC}"
+    echo -e "${BLUE}NAPI processing budget (useful for WireGuard/QUIC/UDP tunnels).${NC}"
     print_separator
 
-    local ram_mb pages max_buf def_buf min_buf backlog
-    ram_mb=$(_get_ram_mb)
-    pages=$(_get_ram_pages)
-
-    local udp_min=$(( pages * 8 / 100 ))
-    local udp_press=$(( pages * 14 / 100 ))
-    local udp_max=$(( pages * 20 / 100 ))
-
-    if (( ram_mb <= 1536 )); then
-        max_buf=16777216; def_buf=524288; min_buf=65536; backlog=32768
-    elif (( ram_mb <= 4096 )); then
-        max_buf=33554432; def_buf=1048576; min_buf=131072; backlog=100000
-    else
-        max_buf=67108864; def_buf=2097152; min_buf=131072; backlog=250000
-    fi
+    local udp_mem_vals
+    udp_mem_vals=$(_calc_mem_triplet 10 15 25)
 
     local content
     content=$(cat <<EOT
-net.ipv4.udp_mem = ${udp_min} ${udp_press} ${udp_max}
-net.ipv4.udp_rmem_min = ${min_buf}
-net.ipv4.udp_wmem_min = ${min_buf}
-net.core.rmem_max = ${max_buf}
-net.core.wmem_max = ${max_buf}
-net.core.rmem_default = ${def_buf}
-net.core.wmem_default = ${def_buf}
-net.core.netdev_max_backlog = ${backlog}
+net.ipv4.udp_mem = ${udp_mem_vals}
+net.ipv4.udp_rmem_min = 131072
+net.ipv4.udp_wmem_min = 131072
+net.core.rmem_max = 33554432
+net.core.wmem_max = 33554432
+net.core.rmem_default = 1048576
+net.core.wmem_default = 1048576
+net.core.optmem_max = 2097152
+net.core.netdev_max_backlog = 32768
 net.core.netdev_budget = 600
 net.core.netdev_budget_usecs = 8000
 EOT
 )
-    sysctl_persist "94" "udp" "$content"
+    sysctl_persist "udp" "$content"
 
-    if [[ -n "$NETWORK_INTERFACE" ]] && command -v ethtool >/dev/null 2>&1; then
-        local max_rx
-        max_rx=$(ethtool -g "$NETWORK_INTERFACE" 2>/dev/null | awk '/Pre-set maximums:/{f=1; next} f && /^RX:/{print $2; exit}')
-        if [[ -n "$max_rx" && "$max_rx" =~ ^[0-9]+$ && "$max_rx" -gt 0 ]]; then
+    if command -v ethtool >/dev/null 2>&1; then
+        local max_rx max_tx
+        max_rx=$(ethtool -g "$NETWORK_INTERFACE" 2>/dev/null | awk '/^RX:/{print $2; exit}')
+        max_tx=$(ethtool -g "$NETWORK_INTERFACE" 2>/dev/null | awk '/^TX:/{print $2; exit}')
+        if [[ "$max_rx" =~ ^[0-9]+$ && "$max_rx" -gt 0 ]]; then
             ethtool -G "$NETWORK_INTERFACE" rx "$max_rx" 2>/dev/null && \
-                echo -e "${GREEN}RX ring buffer raised to driver max ($max_rx) on $NETWORK_INTERFACE.${NC}"
+                echo -e "${GREEN}RX ring buffer raised to driver max ($max_rx) on $NETWORK_INTERFACE${NC}"
+        fi
+        if [[ "$max_tx" =~ ^[0-9]+$ && "$max_tx" -gt 0 ]]; then
+            ethtool -G "$NETWORK_INTERFACE" tx "$max_tx" 2>/dev/null && \
+                echo -e "${GREEN}TX ring buffer raised to driver max ($max_tx) on $NETWORK_INTERFACE${NC}"
         fi
     fi
 
-    echo -e "${GREEN}UDP optimizer applied (RAM tier: ${ram_mb}MB | max_buf=$((max_buf/1048576))MB | def_buf=$((def_buf/1024))KB).${NC}"
-    local udp_stats
-    udp_stats=$(awk '/^Udp:/ {line=$0} END{print line}' /proc/net/snmp 2>/dev/null)
-    echo -e "${YELLOW}Current /proc/net/snmp baseline (check RcvbufErrors over time):${NC}"
-    echo "  $udp_stats"
+    echo -e "${GREEN}UDP buffer/queue tuning applied and persisted (udp_mem: $udp_mem_vals).${NC}"
+    local after
+    after=$(grep -i '^Udp:' -A1 /proc/net/snmp 2>/dev/null | tail -1)
+    echo -e "${YELLOW}Udp: counters right now (RcvbufErrors = OS-level UDP drops so far):${NC}"
+    echo "  snapshot: $after"
 }
 
-# ==============================================================
-# 5) TCP Noise Fixer (Reordering / Jitter / RACK-TLP)
-# ==============================================================
+# ========== TCP noise fixer ==========
 tcp_noise_fixer() {
-    echo -e "\n${YELLOW}TCP Noise / Reordering / Jitter Fixer${NC}"
-    echo -e "${BLUE}Enables RACK-TLP, F-RTO, DSACK, and higher reordering tolerance for noisy links/tunnels.${NC}"
+    echo -e "${YELLOW}TCP noise / instability fixer${NC}"
+    echo -e "${BLUE}Makes TCP more tolerant of reordering, jitter and spurious-loss signals${NC}"
+    echo -e "${BLUE}from noisy links/tunnels using RACK-TLP, F-RTO and higher reordering${NC}"
+    echo -e "${BLUE}thresholds without increasing congestion-control aggressiveness.${NC}"
     print_separator
 
     local content
@@ -608,52 +850,172 @@ net.ipv4.tcp_thin_linear_timeouts = 1
 net.ipv4.tcp_early_retrans = 3
 net.ipv4.tcp_mtu_probing = 1
 net.ipv4.tcp_retries2 = 10
-net.ipv4.tcp_syn_retries = 5
-net.ipv4.tcp_synack_retries = 4
-net.ipv4.tcp_orphan_retries = 2
+net.ipv4.tcp_syn_retries = 6
+net.ipv4.tcp_synack_retries = 5
+net.ipv4.tcp_orphan_retries = 3
 net.ipv4.tcp_timestamps = 1
 net.ipv4.tcp_moderate_rcvbuf = 1
 EOT
 )
-    sysctl_persist "95" "noise" "$content"
-    echo -e "${GREEN}TCP noise & reordering profile applied and persisted.${NC}"
+    sysctl_persist "noise" "$content"
+    echo -e "${GREEN}Applied.${NC}"
+    echo -e "${YELLOW}Trade-off worth knowing: raising tcp_reordering delays fast-retransmit${NC}"
+    echo -e "${YELLOW}slightly, which is a net win on reordering-prone tunnels but means real${NC}"
+    echo -e "${YELLOW}loss on a genuinely bad link is noticed a little later.${NC}"
 }
 
-# ==============================================================
-# 6) TCP Fast Open (Mode 3: Client + Server)
-# ==============================================================
-tcp_fastopen_enable() {
-    echo -e "\n${YELLOW}Enabling TCP Fast Open (mode 3: client + server)...${NC}"
-    print_separator
+self_update() {
+    echo -e "${YELLOW}Local version: $SCRIPT_VERSION${NC}"
+    echo -e "${YELLOW}10.2: Fixed root/logging init order, interface detection, UFW/ICMP header${NC}"
+    echo -e "${YELLOW}checks, sysctl.d profile conflicts, RAM-aware TCP/UDP memory tuning,${NC}"
+    echo -e "${YELLOW}CPU optimizer OOM & rc.local fixes, DNS/Netplan/Swap/MTU reliability,${NC}"
+    echo -e "${YELLOW}and cleaned menu (1-33).${NC}"
+}
 
-    sysctl_persist "96" "tfo" "net.ipv4.tcp_fastopen = 3"
-    sysctl -w net.ipv4.tcp_fastopen=3 >/dev/null 2>&1 || true
+manage_firewall() {
+    echo -e "\n${YELLOW}Firewall Management${NC}"
+    if ! command -v ufw >/dev/null 2>&1 && ! command -v firewall-cmd >/dev/null 2>&1; then
+        echo -e "${RED}Neither ufw nor firewalld is installed on this system.${NC}"
+        return 1
+    fi
+    echo -e "1) Enable Firewall"
+    echo -e "2) Disable Firewall"
+    echo -e "3) Open Port"
+    echo -e "4) Close Port"
+    echo -e "5) List Open Ports"
+    echo -e "6) Back"
+    read -p "Choice [1-6]: " fw
+    case $fw in
+        1)
+            if command -v ufw >/dev/null 2>&1; then ufw enable
+            elif command -v firewall-cmd >/dev/null 2>&1; then systemctl enable --now firewalld; fi
+            ;;
+        2)
+            if command -v ufw >/dev/null 2>&1; then ufw disable
+            elif command -v firewall-cmd >/dev/null 2>&1; then systemctl disable --now firewalld; fi
+            ;;
+        3)
+            read -p "Port (1-65535): " port
+            if [[ ! "$port" =~ ^[0-9]+$ ]] || [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then
+                echo -e "${RED}Invalid port number.${NC}"; return 1
+            fi
+            read -p "Protocol (tcp/udp, default tcp): " proto; proto=${proto:-tcp}
+            if [[ "$proto" != "tcp" && "$proto" != "udp" ]]; then
+                echo -e "${RED}Invalid protocol (use tcp or udp).${NC}"; return 1
+            fi
+            if command -v ufw >/dev/null 2>&1; then ufw allow "$port"/"$proto"
+            elif command -v firewall-cmd >/dev/null 2>&1; then firewall-cmd --permanent --add-port="$port"/"$proto"; firewall-cmd --reload; fi
+            ;;
+        4)
+            read -p "Port (1-65535): " port
+            if [[ ! "$port" =~ ^[0-9]+$ ]] || [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then
+                echo -e "${RED}Invalid port number.${NC}"; return 1
+            fi
+            read -p "Protocol (tcp/udp, default tcp): " proto; proto=${proto:-tcp}
+            if [[ "$proto" != "tcp" && "$proto" != "udp" ]]; then
+                echo -e "${RED}Invalid protocol (use tcp or udp).${NC}"; return 1
+            fi
+            if command -v ufw >/dev/null 2>&1; then ufw deny "$port"/"$proto"
+            elif command -v firewall-cmd >/dev/null 2>&1; then firewall-cmd --permanent --remove-port="$port"/"$proto"; firewall-cmd --reload; fi
+            ;;
+        5)
+            if command -v ufw >/dev/null 2>&1; then ufw status verbose
+            elif command -v firewall-cmd >/dev/null 2>&1; then firewall-cmd --list-all; fi
+            ;;
+        6) return 0 ;;
+        *) echo -e "${RED}Invalid choice.${NC}" ;;
+    esac
+}
 
-    local live
-    live=$(sysctl -n net.ipv4.tcp_fastopen 2>/dev/null)
-    if [[ "$live" == "3" ]]; then
-        echo -e "${GREEN}TCP Fast Open is active: net.ipv4.tcp_fastopen = 3 (persisted).${NC}"
-    else
-        echo -e "${RED}TCP Fast Open did NOT apply - kernel reports: ${live:-unknown}${NC}"
-        echo -e "${YELLOW}Some container kernels (e.g. OpenVZ) restrict TFO.${NC}"
+# ========== IPv6 ==========
+_ipv6_apply() {
+    local val="$1"   # 0 = enable, 1 = disable
+    local ok=1
+    sysctl -w net.ipv6.conf.all.disable_ipv6="$val" >/dev/null 2>&1 || ok=0
+    sysctl -w net.ipv6.conf.default.disable_ipv6="$val" >/dev/null 2>&1 || ok=0
+    sysctl -w net.ipv6.conf.lo.disable_ipv6="$val" >/dev/null 2>&1 || ok=0
+
+    local f
+    for f in /proc/sys/net/ipv6/conf/*/disable_ipv6; do
+        [ -e "$f" ] || continue
+        echo "$val" > "$f" 2>/dev/null || ok=0
+    done
+
+    if [[ "$val" == "1" ]]; then
+        local ifpath ifname
+        for ifpath in /sys/class/net/*; do
+            [ -e "$ifpath" ] || continue
+            ifname=$(basename "$ifpath")
+            [[ "$ifname" == "lo" ]] && continue
+            ip -6 addr flush dev "$ifname" scope global 2>/dev/null
+        done
+    fi
+    [[ "$ok" == "1" ]]
+}
+
+_clean_sysctl_conf_ipv6() {
+    if [ -f /etc/sysctl.conf ]; then
+        sed -i -E '/^[[:space:]]*net\.ipv6\.conf\.(all|default|lo)\.disable_ipv6[[:space:]]*=/d' /etc/sysctl.conf
     fi
 }
 
+manage_ipv6() {
+    echo -e "\n${YELLOW}IPv6 Management${NC}"
+    echo -e "1) Disable IPv6"
+    echo -e "2) Enable IPv6"
+    echo -e "3) Back"
+    read -p "Choice [1-3]: " c
+    case $c in
+        1)
+            if _ipv6_apply 1; then
+                echo -e "${GREEN}IPv6 disabled on all current interfaces.${NC}"
+            else
+                echo -e "${RED}One or more sysctl writes failed - see any errors above.${NC}"
+            fi
+            local live
+            live=$(sysctl -n net.ipv6.conf.all.disable_ipv6 2>/dev/null)
+            echo -e "${YELLOW}Verified state (net.ipv6.conf.all.disable_ipv6): $live${NC}"
+            read -p "Persist across reboot? (y/n): " persist
+            if [[ "$persist" =~ ^[Yy]$ ]]; then
+                _clean_sysctl_conf_ipv6
+                sysctl_persist "ipv6-disable" "net.ipv6.conf.all.disable_ipv6 = 1
+net.ipv6.conf.default.disable_ipv6 = 1
+net.ipv6.conf.lo.disable_ipv6 = 1"
+                echo -e "${GREEN}Persisted across reboots.${NC}"
+            fi
+            ;;
+        2)
+            _ipv6_apply 0
+            sysctl_unpersist "ipv6-disable"
+            _clean_sysctl_conf_ipv6
+            echo -e "${GREEN}IPv6 re-enabled. A reboot (or networking restart) may be needed to get${NC}"
+            echo -e "${GREEN}addresses back via SLAAC/DHCPv6.${NC}"
+            ;;
+        3) return 0 ;;
+        *) echo -e "${RED}Invalid choice.${NC}" ;;
+    esac
+}
+
 # ==============================================================
-# 7) TCP MUX Configuration (Enhanced + Low-Latency)
+# TCP MUX Configuration (Enhanced)
 # ==============================================================
 configure_tcp_mux() {
-    echo -e "\n${YELLOW}Configuring TCP MUX with low-latency & stability tuning...${NC}"
-    print_separator
+    echo -e "${YELLOW}Configuring TCP MUX with advanced stability & performance settings...${NC}"
+
+    if ! sysctl net.ipv4.tcp_available_congestion_control 2>/dev/null | grep -qw bbr; then
+        modprobe tcp_bbr 2>/dev/null
+    fi
+    local cc="cubic"
+    sysctl net.ipv4.tcp_available_congestion_control 2>/dev/null | grep -qw bbr && cc="bbr"
 
     local mux_config="/etc/tcp_mux.conf"
-    cat > "$mux_config" <<'EOT'
-# TCP MUX Config - Enhanced
+    cat > "$mux_config" <<EOT
+# TCP MUX Config - Advanced
 remote_addr = "0.0.0.0:3080"
 transport = "tcpmux"
 token = "your_token"
 connection_pool = 8
-keepalive_period = 45
+keepalive_period = 75
 dial_timeout = 10
 retry_interval = 3
 nodelay = true
@@ -661,139 +1023,430 @@ mux_version = 1
 mux_framesize = 32768
 mux_recievebuffer = 4194304
 mux_streambuffer = 65536
-heartbeat = 30
+heartbeat = 40
 channel_size = 2048
 mux_con = 8
 EOT
 
-    modprobe tcp_bbr 2>/dev/null || true
-    modprobe sch_fq 2>/dev/null || true
-
-    local cc="cubic"
-    sysctl net.ipv4.tcp_available_congestion_control 2>/dev/null | grep -qw bbr && cc="bbr"
-
-    local ram_mb max_buf
-    ram_mb=$(_get_ram_mb)
-    if (( ram_mb <= 1536 )); then max_buf=16777216; else max_buf=33554432; fi
+    echo -e "${BLUE}Applying advanced sysctl settings for low latency and high throughput...${NC}"
 
     local content
     content=$(cat <<EOT
-net.ipv4.tcp_congestion_control = ${cc}
-net.core.default_qdisc = fq
-net.ipv4.tcp_rmem = 4096 131072 ${max_buf}
-net.ipv4.tcp_wmem = 4096 65536 ${max_buf}
-net.core.rmem_max = ${max_buf}
-net.core.wmem_max = ${max_buf}
+net.ipv4.tcp_rmem = 4096 87380 33554432
+net.ipv4.tcp_wmem = 4096 65536 33554432
+net.core.rmem_max = 33554432
+net.core.wmem_max = 33554432
 net.core.rmem_default = 262144
 net.core.wmem_default = 262144
-net.ipv4.tcp_notsent_lowat = 16384
-net.ipv4.tcp_autocorking = 0
-net.ipv4.tcp_slow_start_after_idle = 0
-net.ipv4.tcp_mtu_probing = 1
-net.ipv4.tcp_timestamps = 1
 net.ipv4.tcp_tw_reuse = 1
 net.ipv4.tcp_fin_timeout = 20
 net.ipv4.tcp_max_syn_backlog = 16384
-net.core.somaxconn = 32768
+net.core.somaxconn = 65535
 net.core.netdev_max_backlog = 16384
-net.ipv4.tcp_keepalive_time = 60
-net.ipv4.tcp_keepalive_intvl = 15
-net.ipv4.tcp_keepalive_probes = 5
+net.ipv4.tcp_slow_start_after_idle = 0
+net.ipv4.tcp_notsent_lowat = 131072
+net.ipv4.tcp_mtu_probing = 1
+net.ipv4.tcp_timestamps = 1
+net.ipv4.tcp_window_scaling = 1
+net.ipv4.tcp_sack = 1
+net.ipv4.tcp_fastopen = 3
+net.ipv4.tcp_congestion_control = ${cc}
+net.core.default_qdisc = fq
+net.ipv4.tcp_keepalive_time = 300
+net.ipv4.tcp_keepalive_intvl = 60
+net.ipv4.tcp_keepalive_probes = 10
 EOT
 )
-    sysctl_persist "92" "tcpmux" "$content"
-    [[ -n "$NETWORK_INTERFACE" ]] && tc qdisc replace dev "$NETWORK_INTERFACE" root fq 2>/dev/null || true
+    sysctl_persist "tcpmux" "$content"
+    command -v tc >/dev/null 2>&1 && tc qdisc replace dev "$NETWORK_INTERFACE" root fq 2>/dev/null
 
-    echo -e "${GREEN}TCP MUX config saved to $mux_config and kernel tuning persisted (CC=${cc}, autocorking=0, lowat=16KB).${NC}"
+    echo -e "${GREEN}TCP MUX configured with performance optimizations (cc=$cc, persisted).${NC}"
+}
+
+system_reboot() {
+    if ! confirm_action "Reboot system now?"; then echo -e "${YELLOW}Cancelled.${NC}"; return; fi
+    save_config
+    echo -e "${RED}Rebooting in 3s...${NC}"; sleep 3; reboot
+}
+
+find_best_mtu() {
+    echo -e "${YELLOW}Finding best MTU (testing key standard & tunnel sizes: 1500 down to 1280)...${NC}"
+    local target="1.1.1.1"
+    ping -c 1 -W 2 "$target" >/dev/null 2>&1 || target="8.8.8.8"
+
+    local candidates=(1500 1492 1480 1476 1460 1450 1440 1420 1400 1380 1360 1340 1320 1300 1280)
+    local best_mtu="" best_time="999999" tmp_out mtu payload avg
+    tmp_out=$(mktemp)
+
+    for mtu in "${candidates[@]}"; do
+        payload=$((mtu - 28))
+        echo -ne "MTU $mtu: "
+        if ping -M do -s "$payload" -c 2 -W 2 "$target" >"$tmp_out" 2>&1; then
+            avg=$(awk -F'/' '/min\/avg\/max/ {print $5}' "$tmp_out")
+            if [ -z "$avg" ]; then
+                echo "OK"
+                [ -z "$best_mtu" ] && best_mtu=$mtu
+                continue
+            fi
+            echo "${avg} ms"
+            # Prefer larger MTU unless a smaller MTU is meaningfully faster (>1ms better)
+            if [ -z "$best_mtu" ] || awk -v a="$avg" -v b="$best_time" 'BEGIN{exit !(a < b - 1.0)}'; then
+                best_time="$avg"
+                best_mtu="$mtu"
+            fi
+        else
+            echo "Failed (fragmentation needed)"
+        fi
+    done
+    rm -f "$tmp_out"
+
+    if [ -z "$best_mtu" ]; then
+        echo -e "${RED}No stable MTU found${NC}"
+        return 1
+    fi
+    echo -e "${GREEN}Best MTU: $best_mtu (${best_time} ms)${NC}"
+    read -p "Apply this MTU? (y/n): " a
+    [[ "$a" =~ ^[Yy]$ ]] && configure_mtu "$best_mtu"
+}
+
+github_fixer() {
+    echo -e "${YELLOW}Adding GitHub raw CDN to /etc/hosts...${NC}"
+    local entry="185.199.108.133 raw.githubusercontent.com"
+    if grep -qE '[[:space:]]raw\.githubusercontent\.com([[:space:]]|$)' /etc/hosts 2>/dev/null; then
+        echo -e "${YELLOW}Entry already exists. Updating...${NC}"
+        sed -i -E '/[[:space:]]raw\.githubusercontent\.com([[:space:]]|$)/d' /etc/hosts
+    fi
+    printf '%s\n' "$entry" >> /etc/hosts
+    echo -e "${GREEN}GitHub fix applied.${NC}"
+}
+
+uninstall_haproxy_full() {
+    if ! confirm_action "Uninstall HAProxy completely?"; then return; fi
+    echo -e "${YELLOW}Stopping and removing HAProxy...${NC}"
+    systemctl stop haproxy 2>/dev/null || true
+    systemctl disable haproxy 2>/dev/null || true
+    if command -v apt-get >/dev/null 2>&1; then
+        apt-get purge -y haproxy 2>/dev/null
+        apt-get autoremove -y 2>/dev/null
+    elif command -v dnf >/dev/null 2>&1; then
+        dnf remove -y haproxy 2>/dev/null
+    elif command -v yum >/dev/null 2>&1; then
+        yum remove -y haproxy 2>/dev/null
+    fi
+    echo -e "${GREEN}HAProxy completely removed.${NC}"
+}
+
+timezone_fixer() {
+    echo -e "${YELLOW}Setting timezone to Asia/Tehran...${NC}"
+    if command -v timedatectl >/dev/null 2>&1 && timedatectl set-timezone Asia/Tehran 2>/dev/null; then
+        local tz
+        tz=$(timedatectl 2>/dev/null | awk '/Time zone:/ {print $3}')
+        echo -e "${GREEN}Timezone set to ${tz:-Asia/Tehran}${NC}"
+    else
+        echo -e "${YELLOW}timedatectl not available, setting /etc/localtime manually...${NC}"
+        ln -sf /usr/share/zoneinfo/Asia/Tehran /etc/localtime
+        echo "Asia/Tehran" > /etc/timezone 2>/dev/null || true
+        echo -e "${GREEN}Timezone set to $(date +%Z) (Asia/Tehran)${NC}"
+    fi
+}
+
+# BBR + fq_codel: alternate high-throughput profile (RAM-scaled)
+bbr_fq_codel() {
+    echo -e "${YELLOW}Applying BBR + fq_codel high-throughput profile...${NC}"
+    print_separator
+
+    if ! sysctl net.ipv4.tcp_available_congestion_control 2>/dev/null | grep -qw bbr; then
+        modprobe tcp_bbr 2>/dev/null
+    fi
+    if ! sysctl net.ipv4.tcp_available_congestion_control 2>/dev/null | grep -qw bbr; then
+        echo -e "${RED}This kernel doesn't support BBR (tcp_bbr module unavailable). Aborting.${NC}"
+        return 1
+    fi
+
+    # Remove conflicting fq drop-in so alphabetical order doesn't conflict
+    sysctl_unpersist "bbr"
+
+    local total_mb conntrack_max conntrack_hash tcp_mem_vals
+    total_mb=$(awk '/^MemTotal:/ {printf "%d", $2/1024; exit}' /proc/meminfo 2>/dev/null)
+    total_mb=${total_mb:-1024}
+
+    if [ "$total_mb" -ge 8000 ]; then
+        conntrack_max=1048576
+        conntrack_hash=262144
+    elif [ "$total_mb" -ge 3500 ]; then
+        conntrack_max=524288
+        conntrack_hash=131072
+    elif [ "$total_mb" -ge 1800 ]; then
+        conntrack_max=262144
+        conntrack_hash=65536
+    else
+        conntrack_max=131072
+        conntrack_hash=32768
+    fi
+
+    tcp_mem_vals=$(_calc_mem_triplet 15 25 35)
+
+    modprobe nf_conntrack 2>/dev/null || true
+    if [ -w /sys/module/nf_conntrack/parameters/hashsize ]; then
+        echo "$conntrack_hash" > /sys/module/nf_conntrack/parameters/hashsize 2>/dev/null
+    fi
+
+    local content
+    content=$(cat <<EOT
+net.ipv4.tcp_congestion_control = bbr
+net.core.default_qdisc = fq_codel
+net.ipv4.tcp_rmem = 4096 87380 33554432
+net.ipv4.tcp_wmem = 4096 65536 33554432
+net.core.rmem_max = 67108864
+net.core.wmem_max = 67108864
+net.ipv4.tcp_mem = ${tcp_mem_vals}
+net.netfilter.nf_conntrack_max = ${conntrack_max}
+net.ipv4.ip_local_port_range = 10240 65535
+net.core.somaxconn = 65535
+net.core.netdev_max_backlog = 32768
+net.ipv4.tcp_max_syn_backlog = 65535
+net.ipv4.tcp_slow_start_after_idle = 0
+net.ipv4.tcp_timestamps = 1
+net.ipv4.tcp_mtu_probing = 1
+net.ipv4.tcp_tw_reuse = 1
+fs.file-max = 2097152
+EOT
+)
+    sysctl_persist "fqcodel" "$content"
+    command -v tc >/dev/null 2>&1 && tc qdisc replace dev "$NETWORK_INTERFACE" root fq_codel 2>/dev/null
+
+    if ! grep -q "# netopt soft nofile" /etc/security/limits.conf 2>/dev/null; then
+        cat >> /etc/security/limits.conf <<EOT
+# netopt soft nofile - added by $SCRIPT_NAME
+* soft nofile 1048576
+* hard nofile 1048576
+root soft nofile 1048576
+root hard nofile 1048576
+EOT
+    fi
+    echo -e "${GREEN}BBR+fq_codel profile applied (conntrack=$conntrack_max, tcp_mem=$tcp_mem_vals).${NC}"
+    echo -e "${YELLOW}This uses fq_codel (better for mixed/bufferbloat-heavy traffic). For pure${NC}"
+    echo -e "${YELLOW}BBR pacing accuracy, use 'Install BBR Optimization' instead (uses fq).${NC}"
+}
+
+nameserver_fixer() {
+    echo -e "${YELLOW}Resetting DNS to 1.1.1.1 and 8.8.8.8...${NC}"
+    if _detect_systemd_resolved; then
+        echo -e "${YELLOW}systemd-resolved detected - using resolvectl and persisting drop-in.${NC}"
+        if resolvectl dns "$NETWORK_INTERFACE" 1.1.1.1 8.8.8.8 && resolvectl domain "$NETWORK_INTERFACE" '~.'; then
+            _resolved_persist_dns 1.1.1.1 8.8.8.8
+            echo -e "${GREEN}DNS reset via resolvectl and persisted.${NC}"
+        else
+            echo -e "${RED}resolvectl rejected the change.${NC}"
+            return 1
+        fi
+    else
+        chattr -i /etc/resolv.conf 2>/dev/null || true
+        rm -f /etc/resolv.conf
+        printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\n' > /etc/resolv.conf
+        echo -e "${GREEN}DNS reset.${NC}"
+    fi
+    DNS_SERVERS=("1.1.1.1" "8.8.8.8")
+    CURRENT_DNS=$(_get_live_dns)
+    save_config
+}
+
+ipv6_disable_full() {
+    echo -e "${YELLOW}Disabling IPv6 completely (persisted)...${NC}"
+    if _ipv6_apply 1; then
+        _clean_sysctl_conf_ipv6
+        sysctl_persist "ipv6-disable" "net.ipv6.conf.all.disable_ipv6 = 1
+net.ipv6.conf.default.disable_ipv6 = 1
+net.ipv6.conf.lo.disable_ipv6 = 1"
+        echo -e "${GREEN}IPv6 disabled on all interfaces and persisted across reboots.${NC}"
+    else
+        echo -e "${RED}Some sysctl writes failed - check kernel IPv6 support.${NC}"
+    fi
+}
+
+enable_ipv6() {
+    echo -e "${YELLOW}Enabling IPv6 (persisting in /etc/sysctl.conf)...${NC}"
+    print_separator
+
+    sysctl_unpersist "ipv6-disable"
+    touch /etc/sysctl.conf
+    _clean_sysctl_conf_ipv6
+
+    if printf '\nnet.ipv6.conf.all.disable_ipv6 = 0\nnet.ipv6.conf.default.disable_ipv6 = 0\nnet.ipv6.conf.lo.disable_ipv6 = 0\n' >> /etc/sysctl.conf && \
+       _ipv6_apply 0; then
+        sysctl --system >/dev/null 2>&1
+        local live
+        live=$(sysctl -n net.ipv6.conf.all.disable_ipv6 2>/dev/null)
+        if [[ "$live" == "0" ]]; then
+            echo -e "${GREEN}IPv6 enabled on all interfaces (disable_ipv6 = 0) and persisted.${NC}"
+            echo -e "${YELLOW}If no IPv6 address appears yet, restart networking or reboot to get one via SLAAC/DHCPv6.${NC}"
+        else
+            echo -e "${RED}Setting was written but the live value is still: $live${NC}"
+        fi
+    else
+        echo -e "${RED}Failed to enable IPv6 - see errors above.${NC}"
+        return 1
+    fi
+}
+
+system_lock_fixer() {
+    echo -e "${YELLOW}Fixing dpkg/apt locks...${NC}"
+    if pgrep -x "apt|apt-get|dpkg|unattended-upgr" >/dev/null 2>&1; then
+        echo -e "${RED}An apt/dpkg process is currently running!${NC}"
+        if ! confirm_action "Force-kill running apt/dpkg processes and clear locks?"; then
+            echo -e "${YELLOW}Cancelled.${NC}"
+            return 1
+        fi
+        killall -9 apt apt-get dpkg 2>/dev/null || true
+    fi
+    rm -f /var/lib/dpkg/lock /var/lib/dpkg/lock-frontend
+    rm -f /var/cache/apt/archives/lock /var/lib/apt/lists/lock
+    dpkg --configure -a
+    apt-get install -f -y
+    echo -e "${GREEN}Locks cleared and dpkg/apt reconfigured.${NC}"
 }
 
 # ==============================================================
-# 8) CPU & Network Optimizer (Fixed: No artificial delay, no OOM buffers, systemd persistence)
+# CPU Optimizer (separate script integrated)
 # ==============================================================
 cpu_optimizer() {
-    _cpu_install_prereqs() {
-        echo -e "${YELLOW}Installing prerequisites (ethtool, irqbalance, curl)...${NC}"
-        if command -v apt-get >/dev/null 2>&1; then
-            apt-get update -y && apt-get install -y ethtool irqbalance curl
-        elif command -v dnf >/dev/null 2>&1; then
-            dnf install -y ethtool irqbalance curl
-        elif command -v yum >/dev/null 2>&1; then
-            yum install -y ethtool irqbalance curl
+    get_interface() {
+        detect_interface
+    }
+
+    ensure_rc_local() {
+        if [[ ! -f /etc/rc.local ]]; then
+            printf '#!/bin/bash\nexit 0\n' > /etc/rc.local
+            chmod +x /etc/rc.local
+        elif ! head -n1 /etc/rc.local | grep -q '^#!'; then
+            sed -i '1i #!/bin/bash' /etc/rc.local
+            chmod +x /etc/rc.local
         fi
     }
 
-    _cpu_persist_nic_service() {
-        local IF="$NETWORK_INTERFACE"
-        [[ -z "$IF" ]] && { echo -e "${RED}Interface not detected.${NC}"; return 1; }
-        local ethtool_bin ip_bin
-        ethtool_bin=$(command -v ethtool || echo /sbin/ethtool)
-        ip_bin=$(command -v ip || echo /sbin/ip)
-
-        cat > /usr/local/sbin/netopt-cpu-nic.sh <<EOF
-#!/bin/bash
-$ethtool_bin -K $IF gro on gso on tso on 2>/dev/null || true
-$ip_bin link set dev $IF txqueuelen 2500 2>/dev/null || true
-EOF
-        chmod +x /usr/local/sbin/netopt-cpu-nic.sh
-
-        cat > /etc/systemd/system/netopt-cpu.service <<'EOF'
-[Unit]
-Description=Ultimate Network Optimizer NIC Offload & Queue Tuning
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=oneshot
-RemainAfterExit=yes
-ExecStart=/usr/local/sbin/netopt-cpu-nic.sh
-
-[Install]
-WantedBy=multi-user.target
-EOF
-        systemctl daemon-reload
-        systemctl enable --now netopt-cpu.service 2>/dev/null || /usr/local/sbin/netopt-cpu-nic.sh
-        echo -e "${GREEN}NIC offloads (GRO/GSO/TSO ON for lower CPU load) & txqueuelen=2500 applied & persisted.${NC}"
+    backup_files() {
+        if [[ -f /etc/sysctl.conf && ! -f /etc/sysctl.conf.backup ]]; then
+            cp /etc/sysctl.conf /etc/sysctl.conf.backup
+            echo -e "${GREEN}Backup created: /etc/sysctl.conf.backup${NC}"
+        fi
+        if [[ -f /etc/resolv.conf && ! -f /etc/resolv.conf.backup ]]; then
+            cp /etc/resolv.conf /etc/resolv.conf.backup
+            echo -e "${GREEN}Backup created: /etc/resolv.conf.backup${NC}"
+        fi
     }
 
-    _cpu_irqbalance() {
-        if command -v irqbalance >/dev/null 2>&1; then
-            systemctl enable --now irqbalance 2>/dev/null || true
-            echo -e "${GREEN}irqbalance enabled and started.${NC}"
+    restore_backups() {
+        if [[ -f /etc/sysctl.conf.backup ]]; then
+            cp /etc/sysctl.conf.backup /etc/sysctl.conf
+            echo -e "${GREEN}Restored sysctl.conf from backup${NC}"
+        fi
+        if [[ -f /etc/resolv.conf.backup ]]; then
+            chattr -i /etc/resolv.conf 2>/dev/null || true
+            cp /etc/resolv.conf.backup /etc/resolv.conf
+            echo -e "${GREEN}Restored resolv.conf from backup${NC}"
+        fi
+    }
+
+    install_prerequisites() {
+        echo -e "${YELLOW}Installing prerequisites...${NC}"
+        apt-get update
+        apt-get install -y ethtool irqbalance nano curl wget iproute2
+        echo -e "${GREEN}Prerequisites installed${NC}"
+    }
+
+    step1() {
+        echo -e "${YELLOW}Step 1: Disabling TSO/GSO/GRO...${NC}"
+        local IF
+        IF=$(get_interface)
+        if [[ -n "$IF" ]]; then
+            ethtool -K "$IF" tso off gso off gro off 2>/dev/null || \
+                echo -e "${YELLOW}Some offload flags not supported by $IF driver (skipped).${NC}"
+            echo -e "${GREEN}TSO/GSO/GRO offload step completed on $IF${NC}"
+            ensure_rc_local
+            if ! grep -q "ethtool -K $IF" /etc/rc.local 2>/dev/null; then
+                sed -i '/^exit 0$/d' /etc/rc.local
+                echo "ethtool -K $IF tso off gso off gro off 2>/dev/null || true" >> /etc/rc.local
+                echo "exit 0" >> /etc/rc.local
+                chmod +x /etc/rc.local
+            fi
         else
-            echo -e "${YELLOW}irqbalance not installed.${NC}"
+            echo -e "${RED}Failed to detect network interface${NC}"
         fi
     }
 
-    _cpu_qdisc() {
-        local IF="$NETWORK_INTERFACE"
-        [[ -z "$IF" ]] && return 1
-        modprobe sch_cake 2>/dev/null || true
-        if tc qdisc replace dev "$IF" root cake besteffort nat 2>/dev/null; then
-            echo -e "${GREEN}CAKE qdisc applied on $IF.${NC}"
+    step2() {
+        echo -e "${YELLOW}Step 2: Setting txqueuelen to 2500...${NC}"
+        local IF
+        IF=$(get_interface)
+        if [[ -n "$IF" ]]; then
+            ip link set dev "$IF" txqueuelen 2500
+            echo -e "${GREEN}txqueuelen set to 2500 on $IF${NC}"
+            ensure_rc_local
+            if ! grep -q "ip link set dev $IF txqueuelen" /etc/rc.local 2>/dev/null; then
+                sed -i '/^exit 0$/d' /etc/rc.local
+                echo "ip link set dev $IF txqueuelen 2500" >> /etc/rc.local
+                echo "exit 0" >> /etc/rc.local
+                chmod +x /etc/rc.local
+            fi
         else
-            tc qdisc replace dev "$IF" root fq_codel 2>/dev/null && \
-                echo -e "${YELLOW}sch_cake unavailable on this kernel; applied fq_codel on $IF instead.${NC}"
+            echo -e "${RED}Failed to detect network interface${NC}"
         fi
     }
 
-    _cpu_sysctl_core() {
-        local ram_mb pages min_free max_buf cc="cubic"
-        ram_mb=$(_get_ram_mb)
-        pages=$(_get_ram_pages)
+    step3() {
+        echo -e "${YELLOW}Step 3: Configuring irqbalance...${NC}"
+        apt-get install -y irqbalance
+        systemctl enable --now irqbalance
+        echo -e "${GREEN}irqbalance configured and started${NC}"
+    }
+
+    step4() {
+        echo -e "${YELLOW}Step 4: Applying HTB + fq_codel qdisc configuration...${NC}"
+        local IF
+        IF=$(get_interface)
+        if [[ -n "$IF" ]]; then
+            tc qdisc del dev "$IF" root 2>/dev/null || true
+            tc qdisc add dev "$IF" root handle 1: htb default 20
+            tc class add dev "$IF" parent 1: classid 1:1 htb rate 1gbit ceil 1gbit
+            tc class add dev "$IF" parent 1:1 classid 1:10 htb rate 200mbit ceil 1gbit prio 1
+            tc class add dev "$IF" parent 1:1 classid 1:20 htb rate 800mbit ceil 1gbit prio 2
+            tc qdisc add dev "$IF" parent 1:10 handle 10: fq_codel limit 1000
+            tc qdisc add dev "$IF" parent 1:20 handle 20: fq_codel limit 10000
+            tc filter add dev "$IF" parent 1: protocol ip prio 1 u32 match ip dport 22 0xffff flowid 1:10
+            tc filter add dev "$IF" parent 1: protocol ip prio 1 u32 match ip sport 22 0xffff flowid 1:10
+            tc filter add dev "$IF" parent 1: protocol ip prio 2 u32 match ip protocol 1 0xff flowid 1:10
+            echo -e "${GREEN}HTB + fq_codel qdisc configuration applied${NC}"
+        else
+            echo -e "${RED}Failed to detect network interface${NC}"
+        fi
+    }
+
+    step5() {
+        echo -e "${YELLOW}Step 5: Applying Cake qdisc configuration (with fq fallback)...${NC}"
+        local IF
+        IF=$(get_interface)
+        if [[ -n "$IF" ]]; then
+            tc qdisc del dev "$IF" root 2>/dev/null || true
+            if tc qdisc add dev "$IF" root cake bandwidth 1Gbit besteffort ack-filter nat 2>/dev/null; then
+                echo -e "${GREEN}Cake qdisc configuration applied on $IF${NC}"
+            else
+                tc qdisc replace dev "$IF" root fq 2>/dev/null || true
+                echo -e "${YELLOW}Cake qdisc unsupported by this kernel; fell back to fq on $IF.${NC}"
+            fi
+        else
+            echo -e "${RED}Failed to detect network interface${NC}"
+        fi
+    }
+
+    step6() {
+        echo -e "${YELLOW}Step 6: Applying sysctl configuration...${NC}"
+        local cc="cubic"
         modprobe tcp_bbr 2>/dev/null || true
         sysctl net.ipv4.tcp_available_congestion_control 2>/dev/null | grep -qw bbr && cc="bbr"
 
-        if (( ram_mb <= 1536 )); then
-            min_free=32768; max_buf=16777216
-        elif (( ram_mb <= 4096 )); then
-            min_free=65536; max_buf=33554432
-        else
-            min_free=131072; max_buf=67108864
-        fi
-
-        local t_min=$(( pages * 10 / 100 ))
-        local t_pr=$(( pages * 18 / 100 ))
-        local t_max=$(( pages * 25 / 100 ))
+        local tcp_mem_vals udp_mem_vals
+        tcp_mem_vals=$(_calc_mem_triplet 15 25 35)
+        udp_mem_vals=$(_calc_mem_triplet 10 15 25)
 
         local content
         content=$(cat <<EOT
@@ -804,32 +1457,35 @@ fs.inotify.max_user_watches = 524288
 vm.swappiness = 10
 vm.dirty_ratio = 15
 vm.dirty_background_ratio = 5
-vm.min_free_kbytes = ${min_free}
+vm.min_free_kbytes = 65536
 vm.vfs_cache_pressure = 50
+vm.overcommit_memory = 1
 net.core.somaxconn = 65535
 net.core.netdev_max_backlog = 32768
 net.core.dev_weight = 64
 net.core.default_qdisc = fq
 net.core.rmem_default = 262144
 net.core.wmem_default = 262144
-net.core.rmem_max = ${max_buf}
-net.core.wmem_max = ${max_buf}
-net.core.optmem_max = 65536
+net.core.rmem_max = 16777216
+net.core.wmem_max = 16777216
+net.core.optmem_max = 262144
 net.ipv4.ip_forward = 1
 net.ipv4.ip_local_port_range = 10240 65535
-net.ipv4.tcp_mem = ${t_min} ${t_pr} ${t_max}
-net.ipv4.udp_mem = ${t_min} ${t_pr} ${t_max}
-net.ipv4.tcp_rmem = 4096 131072 ${max_buf}
-net.ipv4.tcp_wmem = 4096 65536 ${max_buf}
-net.ipv4.udp_rmem_min = 65536
-net.ipv4.udp_wmem_min = 65536
+net.ipv4.tcp_mem = ${tcp_mem_vals}
+net.ipv4.udp_mem = ${udp_mem_vals}
+net.ipv4.tcp_rmem = 4096 87380 16777216
+net.ipv4.tcp_wmem = 4096 65536 16777216
+net.ipv4.udp_rmem_min = 16384
+net.ipv4.udp_wmem_min = 16384
 net.ipv4.tcp_congestion_control = ${cc}
 net.ipv4.tcp_timestamps = 1
 net.ipv4.tcp_notsent_lowat = 131072
 net.ipv4.tcp_no_metrics_save = 1
 net.ipv4.tcp_window_scaling = 1
+net.ipv4.tcp_adv_win_scale = 1
 net.ipv4.tcp_mtu_probing = 1
 net.ipv4.tcp_base_mss = 1024
+net.ipv4.tcp_min_snd_mss = 536
 net.ipv4.tcp_fastopen = 3
 net.ipv4.tcp_slow_start_after_idle = 0
 net.ipv4.tcp_sack = 1
@@ -842,17 +1498,20 @@ net.ipv4.tcp_syncookies = 1
 net.ipv4.tcp_tw_reuse = 1
 net.ipv4.tcp_rfc1337 = 1
 net.ipv4.tcp_fin_timeout = 20
-net.ipv4.tcp_keepalive_time = 180
-net.ipv4.tcp_keepalive_probes = 5
-net.ipv4.tcp_keepalive_intvl = 20
-net.ipv4.tcp_max_syn_backlog = 32768
+net.ipv4.tcp_keepalive_time = 120
+net.ipv4.tcp_keepalive_probes = 4
+net.ipv4.tcp_keepalive_intvl = 15
+net.ipv4.tcp_max_syn_backlog = 65535
 net.ipv4.tcp_max_tw_buckets = 262144
 net.ipv4.tcp_max_orphans = 32768
 net.ipv4.tcp_retries1 = 3
 net.ipv4.tcp_retries2 = 10
 net.ipv4.tcp_syn_retries = 5
-net.ipv4.tcp_synack_retries = 4
-net.ipv4.tcp_orphan_retries = 2
+net.ipv4.tcp_synack_retries = 5
+net.ipv4.tcp_orphan_retries = 3
+net.ipv4.tcp_abort_on_overflow = 0
+net.ipv4.conf.all.rp_filter = 0
+net.ipv4.conf.default.rp_filter = 0
 net.ipv4.conf.all.accept_source_route = 0
 net.ipv4.conf.default.accept_source_route = 0
 net.ipv4.conf.all.send_redirects = 0
@@ -861,311 +1520,474 @@ net.ipv4.icmp_echo_ignore_broadcasts = 1
 net.ipv4.icmp_ignore_bogus_error_responses = 1
 EOT
 )
-        sysctl_persist "91" "cpu" "$content"
-        echo -e "${GREEN}CPU & kernel sysctl optimization applied (CC=${cc}, RAM tier=${ram_mb}MB).${NC}"
+        sysctl_persist "cpu" "$content"
+        echo -e "${GREEN}sysctl configuration applied (via ${NETOPT_TAG}-cpu.conf, /etc/sysctl.conf left untouched)${NC}"
     }
 
-    _cpu_uninstall() {
+    advanced_optimization() {
+        echo -e "${YELLOW}Applying advanced server optimization...${NC}"
+        local cc="cubic"
+        modprobe tcp_bbr 2>/dev/null || true
+        sysctl net.ipv4.tcp_available_congestion_control 2>/dev/null | grep -qw bbr && cc="bbr"
+
+        local content
+        content=$(cat <<EOT
+net.ipv4.tcp_keepalive_time = 300
+net.ipv4.tcp_keepalive_intvl = 60
+net.ipv4.tcp_keepalive_probes = 10
+net.core.somaxconn = 65535
+net.ipv4.tcp_max_syn_backlog = 16384
+net.core.netdev_max_backlog = 16384
+net.ipv4.tcp_max_tw_buckets = 200000
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = ${cc}
+net.ipv4.tcp_timestamps = 1
+net.ipv4.tcp_window_scaling = 1
+net.ipv4.tcp_sack = 1
+net.ipv4.tcp_ecn = 2
+net.ipv4.tcp_moderate_rcvbuf = 1
+net.ipv4.tcp_fastopen = 3
+net.ipv4.tcp_mtu_probing = 1
+net.ipv4.tcp_base_mss = 1024
+net.ipv4.tcp_rmem = 4096 87380 16777216
+net.ipv4.tcp_wmem = 4096 65536 16777216
+net.core.rmem_max = 33554432
+net.core.wmem_max = 33554432
+net.core.rmem_default = 524288
+net.core.wmem_default = 524288
+EOT
+)
+        sysctl_persist "cpu-advanced" "$content"
+        echo -e "${GREEN}Advanced optimization applied (cc=$cc)${NC}"
+    }
+
+    change_dns() {
+        echo -e "${YELLOW}Changing DNS servers...${NC}"
+        echo "Select DNS provider:"
+        echo "1) Google DNS (8.8.8.8, 8.8.4.4)"
+        echo "2) Cloudflare DNS (1.1.1.1, 1.0.0.1)"
+        echo "3) OpenDNS (208.67.222.222, 208.67.220.220)"
+        echo "4) Custom DNS"
+        read -p "Choose option (1-4): " dns_choice
+        local d1="" d2=""
+        case $dns_choice in
+            1) d1="8.8.8.8"; d2="8.8.4.4" ;;
+            2) d1="1.1.1.1"; d2="1.0.0.1" ;;
+            3) d1="208.67.222.222"; d2="208.67.220.220" ;;
+            4)
+                read -p "Enter primary DNS: " d1
+                read -p "Enter secondary DNS: " d2
+                if ! validate_ip "${d1%%%*}"; then
+                    echo -e "${RED}Invalid primary DNS IP.${NC}"; return 1
+                fi
+                if [[ -n "$d2" ]] && ! validate_ip "${d2%%%*}"; then
+                    echo -e "${RED}Invalid secondary DNS IP, ignoring it.${NC}"; d2=""
+                fi
+                ;;
+            *)
+                echo -e "${RED}Invalid option${NC}"
+                return
+                ;;
+        esac
+
+        local IF
+        IF=$(get_interface)
+        if _detect_systemd_resolved; then
+            if [[ -n "$d2" ]]; then
+                resolvectl dns "$IF" "$d1" "$d2" && resolvectl domain "$IF" '~.'
+                _resolved_persist_dns "$d1" "$d2"
+            else
+                resolvectl dns "$IF" "$d1" && resolvectl domain "$IF" '~.'
+                _resolved_persist_dns "$d1"
+            fi
+        else
+            chattr -i /etc/resolv.conf 2>/dev/null || true
+            echo "nameserver $d1" > /etc/resolv.conf
+            [[ -n "$d2" ]] && echo "nameserver $d2" >> /etc/resolv.conf
+            if [[ -f /etc/resolvconf/resolv.conf.d/head ]]; then
+                cat /etc/resolv.conf > /etc/resolvconf/resolv.conf.d/head
+                resolvconf -u 2>/dev/null || true
+            fi
+        fi
+        DNS_SERVERS=("$d1")
+        [[ -n "$d2" ]] && DNS_SERVERS+=("$d2")
+        CURRENT_DNS=$(_get_live_dns)
+        save_config
+        echo -e "${GREEN}DNS changed successfully${NC}"
+    }
+
+    change_mtu() {
+        echo -e "${YELLOW}Changing MTU...${NC}"
+        local IF
+        IF=$(get_interface)
+        if [[ -n "$IF" ]]; then
+            read -p "Enter MTU value (576-9000, default: 1500): " mtu_value
+            mtu_value=${mtu_value:-1500}
+            if [[ ! "$mtu_value" =~ ^[0-9]+$ ]] || [ "$mtu_value" -lt 576 ] || [ "$mtu_value" -gt 9000 ]; then
+                echo -e "${RED}Invalid MTU value.${NC}"; return 1
+            fi
+            ip link set dev "$IF" mtu "$mtu_value"
+            echo -e "${GREEN}MTU changed to $mtu_value on $IF${NC}"
+            ensure_rc_local
+            sed -i "/ip link set dev $IF mtu /d" /etc/rc.local 2>/dev/null
+            sed -i '/^exit 0$/d' /etc/rc.local 2>/dev/null
+            echo "ip link set dev $IF mtu $mtu_value" >> /etc/rc.local
+            echo "exit 0" >> /etc/rc.local
+            chmod +x /etc/rc.local
+            CURRENT_MTU=$mtu_value
+            save_config
+        else
+            echo -e "${RED}Failed to detect network interface${NC}"
+        fi
+    }
+
+    uninstall_changes() {
+        echo -e "${YELLOW}Uninstalling all changes...${NC}"
+        restore_backups
         sysctl_unpersist "cpu"
         sysctl_unpersist "cpu-advanced"
-        systemctl disable --now netopt-cpu.service 2>/dev/null || true
-        rm -f /etc/systemd/system/netopt-cpu.service /usr/local/sbin/netopt-cpu-nic.sh
-        systemctl daemon-reload 2>/dev/null || true
-        if [[ -n "$NETWORK_INTERFACE" ]]; then
-            tc qdisc replace dev "$NETWORK_INTERFACE" root fq_codel 2>/dev/null || true
-            ip link set dev "$NETWORK_INTERFACE" txqueuelen 1000 2>/dev/null || true
+        sysctl --system >/dev/null 2>&1
+        local IF
+        IF=$(get_interface)
+        if [[ -n "$IF" ]]; then
+            tc qdisc del dev "$IF" root 2>/dev/null || true
+            ethtool -K "$IF" tso on gso on gro on 2>/dev/null || true
+            ip link set dev "$IF" txqueuelen 1000 2>/dev/null || true
         fi
-        systemctl disable --now irqbalance 2>/dev/null || true
-        sysctl --system >/dev/null 2>&1 || true
-        echo -e "${GREEN}CPU Optimizer changes removed.${NC}"
+        if [[ -f /etc/rc.local ]]; then
+            printf '#!/bin/bash\nexit 0\n' > /etc/rc.local
+        fi
+        systemctl stop irqbalance 2>/dev/null || true
+        systemctl disable irqbalance 2>/dev/null || true
+        echo -e "${GREEN}All changes uninstalled${NC}"
+        echo -e "${YELLOW}Reboot recommended for complete reset${NC}"
+    }
+
+    full_installation() {
+        echo -e "${BLUE}Starting full optimization installation...${NC}"
+        backup_files
+        install_prerequisites
+        step1
+        step2
+        step3
+        step5
+        step6
+        advanced_optimization
+        echo -e "${GREEN}Full optimization completed successfully${NC}"
     }
 
     while true; do
         clear
-        echo -e "${BLUE}===========================================${NC}"
-        echo -e "${GREEN}${BOLD}      CPU & Network Optimizer Suite${NC}"
-        echo -e "${BLUE}===========================================${NC}"
-        echo "1) Full CPU & Network Optimization (Recommended)"
-        echo "2) Sysctl Tuning Only (RAM-aware)"
-        echo "3) NIC Offloads + txqueuelen + irqbalance Only"
-        echo "4) Apply CAKE / fq_codel Qdisc"
-        echo "5) Uninstall CPU Optimizer Changes"
-        echo "6) Back to Main Menu"
-        echo -e "${BLUE}===========================================${NC}"
-        read -r -p "Choose an option [1-6]: " c_choice
-        case "$c_choice" in
-            1)
-                _cpu_install_prereqs
-                _cpu_persist_nic_service
-                _cpu_irqbalance
-                _cpu_sysctl_core
-                _cpu_qdisc
-                read -r -p "Press [Enter] to continue..."
-                ;;
-            2) _cpu_sysctl_core; read -r -p "Press [Enter] to continue..." ;;
-            3) _cpu_install_prereqs; _cpu_persist_nic_service; _cpu_irqbalance; read -r -p "Press [Enter] to continue..." ;;
-            4) _cpu_qdisc; read -r -p "Press [Enter] to continue..." ;;
-            5) _cpu_uninstall; read -r -p "Press [Enter] to continue..." ;;
-            6) return 0 ;;
-            *) echo -e "${RED}Invalid option.${NC}"; sleep 1 ;;
+        echo -e "${BLUE}================================${NC}"
+        echo -e "${GREEN}    CPU & Network Optimizer    ${NC}"
+        echo -e "${BLUE}================================${NC}"
+        echo -e "${YELLOW}Available options:${NC}"
+        echo -e "${GREEN}1)${NC} Full installation (all optimizations)"
+        echo -e "${GREEN}2)${NC} Uninstall all changes"
+        echo -e "${GREEN}3)${NC} Reboot server"
+        echo -e "${GREEN}4)${NC} Change DNS"
+        echo -e "${GREEN}5)${NC} Change MTU"
+        echo -e "${GREEN}6)${NC} Advanced optimization only"
+        echo -e "${GREEN}7)${NC} Exit to main menu"
+        echo -e "${BLUE}================================${NC}"
+        read -p "Choose an option (1-7): " choice
+        case $choice in
+            1) full_installation; read -p "Press Enter to continue..." ;;
+            2) uninstall_changes; read -p "Press Enter to continue..." ;;
+            3) echo -e "${YELLOW}Rebooting server...${NC}"; reboot ;;
+            4) change_dns; read -p "Press Enter to continue..." ;;
+            5) change_mtu; read -p "Press Enter to continue..." ;;
+            6) backup_files; advanced_optimization; read -p "Press Enter to continue..." ;;
+            7) echo -e "${GREEN}Returning to main menu...${NC}"; return 0 ;;
+            *) echo -e "${RED}Invalid option${NC}"; read -p "Press Enter to continue..." ;;
         esac
     done
 }
 
-# ==============================================================
-# 9) Configure Custom MTU (Safe Netplan / NM / Interfaces)
-# ==============================================================
-configure_mtu() {
-    local new_mtu="$1"
-    if [[ -z "$NETWORK_INTERFACE" ]]; then
-        echo -e "${RED}No active network interface detected.${NC}"
-        return 1
-    fi
-    local old_mtu
-    old_mtu=$(cat "/sys/class/net/$NETWORK_INTERFACE/mtu" 2>/dev/null || echo "$DEFAULT_MTU")
-    if [[ ! "$new_mtu" =~ ^[0-9]+$ ]] || (( new_mtu < 576 || new_mtu > 9000 )); then
-        echo -e "${RED}Invalid MTU (must be 576-9000).${NC}"
-        return 1
-    fi
+# ========== FULL UNINSTALL ==========
+full_uninstall() {
+    echo -e "${RED}${BOLD}=== FULL UNINSTALL ===${NC}"
+    echo "This attempts to undo every change this script can make:"
+    echo "  - MTU, DNS, IPv6, BBR/UDP/TCP-noise/TCP-FastOpen/CPU-optimizer sysctl tuning"
+    echo "  - HAProxy (full package purge, if installed)"
+    echo "  - the GitHub-fixer /etc/hosts entry"
+    echo "  - MTU 1476 @reboot cron job & limits.conf entries"
+    echo "  - CPU Optimizer's tc/ethtool/rc.local/irqbalance changes"
+    echo "  - this script's own config, log and backup files (optional, asked separately)"
+    if ! confirm_action "This cannot be undone. Continue?"; then return; fi
 
-    if ! ip link set dev "$NETWORK_INTERFACE" mtu "$new_mtu"; then
-        echo -e "${RED}Failed to apply runtime MTU!${NC}"
-        return 1
-    fi
-    if ! _test_connectivity; then
-        echo -e "${RED}Connectivity check failed at MTU=$new_mtu! Rolling back to $old_mtu...${NC}"
-        ip link set dev "$NETWORK_INTERFACE" mtu "$old_mtu"
-        return 1
+    sysctl_unpersist_all
+    _clean_sysctl_conf_ipv6
+    _ipv6_apply 0
+
+    if [ -f /etc/sysctl.d/99-custom.conf ]; then
+        sed -i -E '/^[[:space:]]*net\.ipv4\.tcp_fastopen[[:space:]]*=/d' /etc/sysctl.d/99-custom.conf
+        [ ! -s /etc/sysctl.d/99-custom.conf ] && rm -f /etc/sysctl.d/99-custom.conf
     fi
 
-    # Clear any old cron/systemd MTU overrides for this interface
-    _remove_mtu_cron_and_service "$NETWORK_INTERFACE"
+    ip link set dev "$NETWORK_INTERFACE" mtu 1500 2>/dev/null
+    _clear_mtu_cron "$NETWORK_INTERFACE"
+    _clear_mtu_cron "eth0"
+    reset_dns
 
-    local config_applied=false
-
-    # 1. Netplan (safe block-scoped update + validation)
-    if [[ -d /etc/netplan ]] && command -v netplan >/dev/null 2>&1; then
-        local f
-        f=$(grep -rl "$NETWORK_INTERFACE:" /etc/netplan/*.yaml 2>/dev/null | head -n1)
-        if [[ -f "$f" ]]; then
-            local bak="${f}.netopt.bak"
-            cp "$f" "$bak"
-            awk -v iface="$NETWORK_INTERFACE" -v mtu="$new_mtu" '
-            BEGIN { in_if=0; done_mtu=0; indent="" }
-            {
-                if ($0 ~ "^[[:space:]]*" iface ":") {
-                    in_if=1
-                    match($0, /^[[:space:]]*/)
-                    base_len=RLENGTH
-                    indent=substr($0, 1, base_len) "  "
-                    print
-                    next
-                }
-                if (in_if) {
-                    match($0, /^[[:space:]]*/)
-                    if ($0 !~ /^[[:space:]]*$/ && $0 !~ /^[[:space:]]*#/ && RLENGTH <= base_len) {
-                        if (!done_mtu) { print indent "mtu: " mtu; done_mtu=1 }
-                        in_if=0
-                    } else if ($0 ~ /^[[:space:]]*mtu:[[:space:]]*/) {
-                        sub(/mtu:[[:space:]]*[0-9]+/, "mtu: " mtu)
-                        done_mtu=1
-                        print
-                        next
-                    }
-                }
-                print
-            }
-            END { if (in_if && !done_mtu) print indent "mtu: " mtu }
-            ' "$bak" > "$f"
-
-            if netplan generate >/dev/null 2>&1 && netplan apply >/dev/null 2>&1; then
-                rm -f "$bak"
-                config_applied=true
-            else
-                echo -e "${YELLOW}Netplan validation failed; restoring original YAML.${NC}"
-                mv "$bak" "$f"
-            fi
-        fi
+    if command -v haproxy >/dev/null 2>&1; then
+        systemctl stop haproxy 2>/dev/null || true
+        systemctl disable haproxy 2>/dev/null || true
+        apt-get purge -y haproxy 2>/dev/null || true
+        apt-get autoremove -y 2>/dev/null || true
     fi
 
-    # 2. NetworkManager (fixed nmcli query)
-    if [[ "$config_applied" == false ]] && command -v nmcli >/dev/null 2>&1 && systemctl is-active --quiet NetworkManager 2>/dev/null; then
-        local con_name
-        con_name=$(nmcli -g GENERAL.CONNECTION dev show "$NETWORK_INTERFACE" 2>/dev/null | head -n1)
-        if [[ -n "$con_name" && "$con_name" != "--" ]]; then
-            if nmcli con mod "$con_name" 802-3-ethernet.mtu "$new_mtu" 2>/dev/null; then
-                nmcli con up "$con_name" >/dev/null 2>&1 || true
-                config_applied=true
-            fi
-        fi
+    sed -i -E '/[[:space:]]raw\.githubusercontent\.com([[:space:]]|$)/d' /etc/hosts 2>/dev/null
+    if grep -q "# netopt soft nofile" /etc/security/limits.conf 2>/dev/null; then
+        sed -i '/# netopt soft nofile/,/root hard nofile 1048576/d' /etc/security/limits.conf
     fi
 
-    # 3. /etc/network/interfaces (block-scoped)
-    if [[ "$config_applied" == false && -f /etc/network/interfaces ]]; then
-        if grep -qE "^[[:space:]]*iface[[:space:]]+${NETWORK_INTERFACE}[[:space:]]+inet" /etc/network/interfaces; then
-            local bak="/etc/network/interfaces.netopt.bak"
-            cp /etc/network/interfaces "$bak"
-            awk -v iface="$NETWORK_INTERFACE" -v mtu="$new_mtu" '
-            BEGIN { in_if=0; done_mtu=0 }
-            /^[[:space:]]*(iface|auto|allow-|mapping|source)/ {
-                if (in_if && !done_mtu) { print "    mtu " mtu; done_mtu=1 }
-                in_if=0
-            }
-            $1=="iface" && $2==iface && $3=="inet" { in_if=1; print; next }
-            in_if && $1=="mtu" { print "    mtu " mtu; done_mtu=1; next }
-            { print }
-            END { if (in_if && !done_mtu) print "    mtu " mtu }
-            ' "$bak" > /etc/network/interfaces
-            rm -f "$bak"
-            config_applied=true
-        fi
+    local IF
+    IF=$(detect_interface)
+    if [[ -n "$IF" ]]; then
+        tc qdisc del dev "$IF" root 2>/dev/null || true
+        ethtool -K "$IF" tso on gso on gro on 2>/dev/null || true
+        ip link set dev "$IF" txqueuelen 1000 2>/dev/null || true
+    fi
+    [[ -f /etc/sysctl.conf.backup ]] && cp /etc/sysctl.conf.backup /etc/sysctl.conf
+    if [[ -f /etc/resolv.conf.backup ]]; then
+        chattr -i /etc/resolv.conf 2>/dev/null || true
+        cp /etc/resolv.conf.backup /etc/resolv.conf
+    fi
+    [[ -f /etc/rc.local ]] && printf '#!/bin/bash\nexit 0\n' > /etc/rc.local
+    systemctl stop irqbalance 2>/dev/null || true
+    systemctl disable irqbalance 2>/dev/null || true
+
+    read -p "Also revert server timezone to UTC? (y/n): " tz
+    [[ "$tz" =~ ^[Yy]$ ]] && timedatectl set-timezone UTC 2>/dev/null
+
+    sysctl --system >/dev/null 2>&1
+
+    read -p "Also delete this script's backups/config/log files? (y/n): " wipe
+    if [[ "$wipe" =~ ^[Yy]$ ]]; then
+        rm -rf "$BACKUP_DIR" "$CONFIG_FILE" "$LOG_FILE" /etc/tcp_mux.conf
     fi
 
-    if [[ "$config_applied" == false ]]; then
-        echo -e "${YELLOW}Applied at runtime only (could not detect Netplan/NM/interfaces config).${NC}"
+    echo -e "${GREEN}Full uninstall complete. A reboot is recommended to confirm a clean state.${NC}"
+}
+
+# ========== TCP Fast Open ==========
+tcp_fastopen_enable() {
+    echo -e "${YELLOW}Enabling TCP Fast Open (mode 3: client+server)...${NC}"
+    print_separator
+
+    local conf="/etc/sysctl.d/99-custom.conf"
+    mkdir -p "$(dirname "$conf")"
+    touch "$conf"
+
+    if grep -qE '^[[:space:]]*net\.ipv4\.tcp_fastopen[[:space:]]*=' "$conf"; then
+        sed -i -E 's/^[[:space:]]*net\.ipv4\.tcp_fastopen[[:space:]]*=.*/net.ipv4.tcp_fastopen = 3/' "$conf"
     else
-        echo -e "${GREEN}MTU=$new_mtu applied and persisted cleanly.${NC}"
+        echo "net.ipv4.tcp_fastopen = 3" >> "$conf"
     fi
 
-    CURRENT_MTU="$new_mtu"
+    if ! sysctl -p "$conf" >/dev/null 2>&1; then
+        echo -e "${RED}sysctl -p failed to apply $conf - check for syntax errors.${NC}"
+    fi
+    sysctl -w net.ipv4.tcp_fastopen=3 >/dev/null 2>&1
+
+    local live
+    live=$(sysctl -n net.ipv4.tcp_fastopen 2>/dev/null)
+    if [[ "$live" == "3" ]]; then
+        echo -e "${GREEN}TCP Fast Open is active: net.ipv4.tcp_fastopen = 3${NC}"
+        echo -e "${GREEN}Persisted in $conf (survives reboot).${NC}"
+    else
+        echo -e "${RED}TCP Fast Open did NOT apply - kernel reports: ${live:-unknown}${NC}"
+        echo -e "${YELLOW}Some kernels/containers (e.g. OpenVZ) don't support TFO.${NC}"
+    fi
+}
+
+# ========== Reset DNS (Full flush + service restart) ==========
+reset_dns_full() {
+    echo -e "${YELLOW}Full DNS reset (flush + restart services)...${NC}"
+    print_separator
+
+    echo -e "${BOLD}=== Current DNS (before) ===${NC}"
+    if command -v resolvectl >/dev/null 2>&1; then
+        resolvectl status 2>/dev/null || true
+    else
+        cat /etc/resolv.conf 2>/dev/null || echo "  (no /etc/resolv.conf)"
+    fi
+    print_separator
+
+    if _detect_systemd_resolved; then
+        echo -e "${YELLOW}Flushing systemd-resolved caches...${NC}"
+        resolvectl flush-caches 2>/dev/null || true
+        echo -e "${YELLOW}Restarting systemd-resolved...${NC}"
+        systemctl restart systemd-resolved
+    elif systemctl list-unit-files 2>/dev/null | grep -q systemd-resolved; then
+        echo -e "${YELLOW}systemd-resolved present but inactive - starting it...${NC}"
+        systemctl restart systemd-resolved 2>/dev/null || \
+            echo -e "${RED}Could not start systemd-resolved.${NC}"
+    else
+        echo -e "${YELLOW}systemd-resolved not present - restarting local caching resolvers instead (if any).${NC}"
+        systemctl is-active --quiet nscd 2>/dev/null && systemctl restart nscd 2>/dev/null || true
+        systemctl is-active --quiet dnsmasq 2>/dev/null && systemctl restart dnsmasq 2>/dev/null || true
+    fi
+
+    if systemctl is-active --quiet NetworkManager 2>/dev/null; then
+        echo -e "${YELLOW}Restarting active NetworkManager...${NC}"
+        systemctl restart NetworkManager 2>/dev/null || \
+            echo -e "${RED}NetworkManager restart failed.${NC}"
+    fi
+
+    print_separator
+    echo -e "${BOLD}=== DNS status (after) ===${NC}"
+    if command -v resolvectl >/dev/null 2>&1; then
+        resolvectl status 2>/dev/null
+    else
+        cat /etc/resolv.conf 2>/dev/null
+    fi
+
+    CURRENT_DNS=$(_get_live_dns)
     save_config
+    echo -e "${GREEN}DNS reset complete.${NC}"
 }
 
-# ==============================================================
-# 10) Find Best Path MTU (Binary PMTU Discovery)
-# ==============================================================
-find_best_mtu() {
-    echo -e "\n${YELLOW}Discovering Maximum Non-Fragmented Path MTU (1280 - 1500)...${NC}"
+# ========== Swap Manager ==========
+manage_swap() {
+    echo -e "\n${YELLOW}Swap Manager${NC}"
     print_separator
-    read -r -p "Target host to probe [default: 1.1.1.1]: " target
-    target=${target:-1.1.1.1}
+    echo -e "${BOLD}Current memory/swap:${NC}"
+    free -h
+    print_separator
+    echo "1) Create/resize swap file"
+    echo "2) Remove swap file"
+    echo "3) Back"
+    read -p "Choice [1-3]: " sc
+    case $sc in
+        1)
+            read -p "Swap size in MB (default 2048): " sz
+            sz=${sz:-2048}
+            if [[ ! "$sz" =~ ^[0-9]+$ ]] || [ "$sz" -lt 64 ]; then
+                echo -e "${RED}Invalid size (minimum 64 MB).${NC}"; return 1
+            fi
+            local avail_mb
+            avail_mb=$(df -BM --output=avail / 2>/dev/null | tail -n1 | tr -dc '0-9')
+            if [[ -n "$avail_mb" && "$avail_mb" -le $((sz + 256)) ]]; then
+                echo -e "${RED}Not enough free disk space on / (available: ${avail_mb}MB, needed: $((sz + 256))MB).${NC}"
+                return 1
+            fi
+            local swapfile="/swapfile"
+            if grep -q "^${swapfile}[[:space:]]" /proc/swaps 2>/dev/null; then
+                echo -e "${YELLOW}Disabling existing $swapfile to resize it...${NC}"
+                if ! swapoff "$swapfile"; then
+                    echo -e "${RED}Could not disable existing swap (not enough free RAM). Aborting.${NC}"
+                    return 1
+                fi
+            fi
+            rm -f "$swapfile" 2>/dev/null
+            echo -e "${YELLOW}Allocating ${sz}MB at $swapfile...${NC}"
+            local allocated=0
+            if command -v fallocate >/dev/null 2>&1 && fallocate -l "${sz}M" "$swapfile" 2>/dev/null; then
+                chmod 600 "$swapfile"
+                if mkswap "$swapfile" >/dev/null 2>&1 && swapon "$swapfile" 2>/dev/null; then
+                    allocated=1
+                else
+                    rm -f "$swapfile"
+                fi
+            fi
+            if [ "$allocated" -eq 0 ]; then
+                echo -e "${YELLOW}Using dd to allocate contiguous swap file...${NC}"
+                dd if=/dev/zero of="$swapfile" bs=1M count="$sz" status=progress || { rm -f "$swapfile"; return 1; }
+                chmod 600 "$swapfile"
+                mkswap "$swapfile" >/dev/null || { echo -e "${RED}mkswap failed.${NC}"; rm -f "$swapfile"; return 1; }
+                swapon "$swapfile" || { echo -e "${RED}swapon failed.${NC}"; rm -f "$swapfile"; return 1; }
+            fi
+            if ! grep -qE "^[^#]*${swapfile}[[:space:]]" /etc/fstab 2>/dev/null; then
+                echo "$swapfile none swap sw 0 0" >> /etc/fstab
+            fi
+            sysctl_persist "swap" "vm.swappiness = 10
+vm.vfs_cache_pressure = 50"
+            echo -e "${GREEN}Swap enabled and persisted in /etc/fstab.${NC}"
+            free -h
+            ;;
+        2)
+            local swapfile="/swapfile"
+            if confirm_action "Remove swap file $swapfile?"; then
+                if grep -q "^${swapfile}[[:space:]]" /proc/swaps 2>/dev/null; then
+                    if ! swapoff "$swapfile"; then
+                        echo -e "${RED}swapoff failed (not enough free RAM to move swap pages back).${NC}"
+                        return 1
+                    fi
+                fi
+                sed -i "\|^${swapfile}[[:space:]]|d" /etc/fstab 2>/dev/null
+                rm -f "$swapfile"
+                sysctl_unpersist "swap"
+                sysctl --system >/dev/null 2>&1
+                echo -e "${GREEN}Swap file removed.${NC}"
+                free -h
+            else
+                echo -e "${YELLOW}Cancelled.${NC}"
+            fi
+            ;;
+        3) return 0 ;;
+        *) echo -e "${RED}Invalid choice.${NC}" ;;
+    esac
+}
 
-    local low=1280 high=1500 best=0 best_rtt=""
-    if ! ping -M do -s $((low - 28)) -c 2 -W 2 "$target" >/dev/null 2>&1; then
-        echo -e "${RED}Target $target did not respond even at MTU 1280 (ICMP blocked or unreachable).${NC}"
+# ========== Install Sub Template (3x-ui gotham-batman) ==========
+install_sub_template() {
+    echo -e "${YELLOW}Installing 3x-ui sub template (gotham-batman)...${NC}"
+    print_separator
+    local dest="/etc/3x-ui/sub_templates/gotham-batman"
+    if ! mkdir -p "$dest"; then
+        echo -e "${RED}Could not create $dest${NC}"; return 1
+    fi
+
+    local url="https://raw.githubusercontent.com/parhampahlevann/sub/main/sub.html?t=$(date +%s)"
+    local tmp_file="${dest}/sub.html.tmp"
+    echo -e "${YELLOW}Downloading sub.html...${NC}"
+    if ! curl -fsSL --connect-timeout 10 --max-time 30 -o "$tmp_file" "$url"; then
+        rm -f "$tmp_file"
+        echo -e "${RED}Download failed - check connectivity/URL.${NC}"
         return 1
     fi
-    best=$low
-
-    while (( low <= high )); do
-        local mid=$(( (low + high) / 2 ))
-        local payload=$(( mid - 28 ))
-        local out rtt
-        if out=$(ping -M do -s "$payload" -c 2 -W 2 "$target" 2>/dev/null); then
-            rtt=$(echo "$out" | awk -F'/' '/min\/avg\/max/ {print $5}')
-            echo -e "  MTU ${BOLD}${mid}${NC} (payload ${payload}): ${GREEN}OK${NC} (${rtt:-?} ms)"
-            best=$mid
-            best_rtt="$rtt"
-            low=$(( mid + 1 ))
-        else
-            echo -e "  MTU ${BOLD}${mid}${NC} (payload ${payload}): ${RED}Fragmented / Dropped${NC}"
-            high=$(( mid - 1 ))
-        fi
-    done
-
-    print_separator
-    echo -e "${GREEN}${BOLD}Maximum Working Path MTU to ${target}: ${best} bytes${NC} (avg RTT: ${best_rtt:-?} ms)"
-    echo -e "${YELLOW}Tip: For tunnels (GRE/WireGuard/VXLAN), subtract tunnel header overhead (e.g. 24-60 bytes).${NC}"
-    read -r -p "Apply MTU $best to $NETWORK_INTERFACE now? (y/n): " ans
-    [[ "$ans" =~ ^[Yy]$ ]] && configure_mtu "$best"
-}
-
-# ==============================================================
-# 11) Ping MTU Size Test
-# ==============================================================
-ping_mtu() {
-    read -r -p "Enter MTU size to test (e.g., 1420, 1476, 1500): " test_mtu
-    read -r -p "Target IP/host [default: 1.1.1.1]: " target
-    target=${target:-1.1.1.1}
-    if [[ "$test_mtu" =~ ^[0-9]+$ ]] && (( test_mtu >= 576 && test_mtu <= 9000 )); then
-        local payload=$(( test_mtu - 28 ))
-        echo -e "${YELLOW}Probing $target with MTU=$test_mtu (ICMP payload=$payload bytes, DF=1)...${NC}"
-        ping -M do -s "$payload" -c 4 -W 2 "$target"
-    else
-        echo -e "${RED}Invalid MTU value (576-9000).${NC}"
+    if [ ! -s "$tmp_file" ]; then
+        echo -e "${RED}Downloaded file is empty - aborting without touching index.html.${NC}"
+        rm -f "$tmp_file"
+        return 1
+    fi
+    mv -f "$tmp_file" "${dest}/sub.html"
+    cp -f "${dest}/sub.html" "${dest}/index.html"
+    chmod 644 "${dest}/sub.html" "${dest}/index.html"
+    ls -la "$dest"
+    echo -e "${GREEN}فایل‌ها دانلود شد! ($dest)${NC}"
+    if [ ! -d /etc/x-ui ] && [ ! -d /usr/local/x-ui ] && ! command -v x-ui >/dev/null 2>&1; then
+        echo -e "${YELLOW}Note: 3x-ui doesn't look installed on this system - template saved but unused until it is.${NC}"
     fi
 }
 
-# ==============================================================
-# 12) Hetzner MTU Fixer (Reset MTU to 1500)
-# ==============================================================
-hetzner_mtu_fixer() {
+# ========== Set MTU 1476 (persist via @reboot cron) ==========
+set_mtu_1476() {
     local target_if="eth0"
     if ! ip link show "$target_if" >/dev/null 2>&1; then
-        echo -e "${YELLOW}Interface eth0 not found; using default interface: $NETWORK_INTERFACE${NC}"
+        echo -e "${YELLOW}No eth0 on this box, using the detected default interface: $NETWORK_INTERFACE${NC}"
         target_if="$NETWORK_INTERFACE"
     fi
 
-    _remove_mtu_cron_and_service "$target_if"
-
-    echo -e "${YELLOW}Running: ip link set dev $target_if mtu 1500${NC}"
-    if ip link set dev "$target_if" mtu 1500; then
-        echo -e "${GREEN}MTU reset to 1500 on $target_if.${NC}"
+    echo -e "${YELLOW}Running: ip link set mtu 1476 dev $target_if${NC}"
+    if ip link set mtu 1476 dev "$target_if"; then
+        echo -e "${GREEN}MTU set to 1476 on $target_if.${NC}"
     else
         echo -e "${RED}Failed to set MTU on $target_if.${NC}"
         return 1
     fi
 
-    if [[ "$target_if" == "$NETWORK_INTERFACE" ]]; then
-        CURRENT_MTU=1500
-        save_config
-    fi
-
-    read -r -p "Persist MTU 1500 across reboots? (y/n): " p
-    if [[ "$p" =~ ^[Yy]$ ]]; then
-        local saved_if="$NETWORK_INTERFACE"
-        NETWORK_INTERFACE="$target_if"
-        configure_mtu 1500
-        NETWORK_INTERFACE="$saved_if"
-    fi
-}
-
-# ==============================================================
-# 13) Set MTU 1476 (Persisted via @reboot Cron or Systemd fallback)
-# ==============================================================
-set_mtu_1476() {
-    local target_if="eth0"
-    if ! ip link show "$target_if" >/dev/null 2>&1; then
-        echo -e "${YELLOW}Interface eth0 not found; using default interface: $NETWORK_INTERFACE${NC}"
-        target_if="$NETWORK_INTERFACE"
-    fi
-
-    echo -e "${YELLOW}Running: ip link set dev $target_if mtu 1476${NC}"
-    if ! ip link set dev "$target_if" mtu 1476; then
-        echo -e "${RED}Failed to set MTU 1476 on $target_if.${NC}"
-        return 1
-    fi
-
-    local live
-    live=$(cat "/sys/class/net/$target_if/mtu" 2>/dev/null)
-    echo -e "${GREEN}Verified live MTU on $target_if: ${live}${NC}"
-
-    _remove_mtu_cron_and_service "$target_if"
-
-    local ip_bin
-    ip_bin=$(command -v ip || echo /sbin/ip)
-    local cron_line="@reboot $ip_bin link set dev $target_if mtu 1476"
-
     if command -v crontab >/dev/null 2>&1; then
-        (crontab -l 2>/dev/null || true; echo "$cron_line") | crontab -
-        echo -e "${GREEN}Persisted via @reboot crontab: $cron_line${NC}"
+        local ip_bin cron_line
+        ip_bin=$(command -v ip || echo /sbin/ip)
+        cron_line="@reboot sleep 10 && $ip_bin link set mtu 1476 dev $target_if"
+        _clear_mtu_cron "$target_if"
+        (crontab -l 2>/dev/null; echo "$cron_line") | crontab -
+        echo -e "${GREEN}Persisted via @reboot crontab entry: $cron_line${NC}"
     else
-        cat > /etc/systemd/system/netopt-mtu.service <<EOF
-[Unit]
-Description=Set MTU 1476 on $target_if
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=oneshot
-ExecStart=$ip_bin link set dev $target_if mtu 1476
-
-[Install]
-WantedBy=multi-user.target
-EOF
-        systemctl daemon-reload
-        systemctl enable netopt-mtu.service 2>/dev/null || true
-        echo -e "${GREEN}crontab not installed; persisted via systemd service (netopt-mtu.service).${NC}"
+        echo -e "${YELLOW}crontab not installed - MTU 1476 applied for current runtime only.${NC}"
     fi
 
     if [[ "$target_if" == "$NETWORK_INTERFACE" ]]; then
@@ -1174,824 +1996,88 @@ EOF
     fi
 }
 
-# ==============================================================
-# 14) Network Speed & Latency Test
-# ==============================================================
-speed_test() {
-    echo -e "\n${YELLOW}Running Network Speed & Latency Test...${NC}"
-    print_separator
-
-    echo -e "${BLUE}${BOLD}[1] ICMP Latency:${NC}"
-    local targets=("1.1.1.1" "8.8.8.8" "9.9.9.9")
-    for t in "${targets[@]}"; do
-        printf "  Ping %-10s : " "$t"
-        local avg
-        avg=$(ping -c 3 -W 2 "$t" 2>/dev/null | awk -F'/' '/min\/avg\/max/ {print $5}')
-        if [[ -n "$avg" ]]; then
-            echo -e "${GREEN}${avg} ms${NC}"
-        else
-            echo -e "${RED}Timeout${NC}"
-        fi
-    done
-
-    if command -v dig >/dev/null 2>&1; then
-        echo -e "\n${BLUE}${BOLD}[2] DNS Query Speed:${NC}"
-        local dns_list=("1.1.1.1" "8.8.8.8" "9.9.9.9")
-        for d in "${dns_list[@]}"; do
-            printf "  DNS  %-10s : " "$d"
-            local qt
-            qt=$(dig google.com @"$d" +stats +time=2 +tries=1 2>/dev/null | awk '/Query time:/ {print $4}')
-            if [[ -n "$qt" ]]; then
-                echo -e "${GREEN}${qt} ms${NC}"
-            else
-                echo -e "${RED}Failed${NC}"
-            fi
-        done
-    fi
-
-    echo -e "\n${BLUE}${BOLD}[3] Download Throughput:${NC}"
-    if command -v curl >/dev/null 2>&1; then
-        local urls=(
-            "https://speed.cloudflare.com/__down?bytes=25000000"
-            "https://fsn1-speed.hetzner.com/100MB.bin"
-            "https://ash-speed.hetzner.com/100MB.bin"
-        )
-        local tested=0
-        for u in "${urls[@]}"; do
-            printf "  Mirror %-48s : " "$u"
-            local speed
-            speed=$(curl -f -L -o /dev/null -w "%{speed_download}" -s -m 12 "$u" 2>/dev/null || echo "0")
-            if awk -v s="$speed" 'BEGIN {exit !(s > 1000)}'; then
-                local mbps
-                mbps=$(awk -v s="$speed" 'BEGIN {printf "%.2f", s / 125000}')
-                echo -e "${GREEN}${mbps} Mbps${NC}"
-                tested=1
-                break
-            else
-                echo -e "${RED}Failed${NC}"
-            fi
-        done
-        [[ "$tested" -eq 0 ]] && echo -e "${RED}All speed test mirrors failed.${NC}"
-    else
-        echo -e "${YELLOW}curl not installed.${NC}"
-    fi
-
-    if [[ -n "$NETWORK_INTERFACE" ]]; then
-        echo -e "\n${BLUE}${BOLD}[4] Interface Traffic ($NETWORK_INTERFACE):${NC}"
-        awk -v iface="${NETWORK_INTERFACE}:" '$1==iface {printf "  RX: %.2f MB | TX: %.2f MB | RX Drops: %s | TX Drops: %s\n", $2/1048576, $10/1048576, $5, $13}' /proc/net/dev
-    fi
-    print_separator
-}
-
-# ==============================================================
-# 15) Configure DNS (IPv4 & IPv6 + Persistent systemd-resolved + Rollback)
-# ==============================================================
-_apply_dns_servers() {
-    local -a servers=("$@")
-    if _detect_systemd_resolved; then
-        mkdir -p "$RESOLVED_D_DIR"
-        cat > "$RESOLVED_DROPIN" <<EOF
-# Managed by $SCRIPT_NAME
-[Resolve]
-DNS=${servers[*]}
-FallbackDNS=1.1.1.1 8.8.8.8
-EOF
-        systemctl restart systemd-resolved 2>/dev/null || true
-        if [[ -n "$NETWORK_INTERFACE" ]]; then
-            resolvectl dns "$NETWORK_INTERFACE" "${servers[@]}" 2>/dev/null || true
-            resolvectl domain "$NETWORK_INTERFACE" '~.' 2>/dev/null || true
-        fi
-        resolvectl flush-caches 2>/dev/null || true
-    else
-        chattr -i /etc/resolv.conf 2>/dev/null || true
-        rm -f /etc/resolv.conf
-        {
-            echo "# Generated by $SCRIPT_NAME ($(date))"
-            for d in "${servers[@]}"; do
-                echo "nameserver $d"
-            done
-            echo "options rotate timeout:2 attempts:3"
-            echo "options single-request-reopen"
-        } > /etc/resolv.conf
-    fi
-}
-
-configure_dns() {
-    echo -e "\n${YELLOW}DNS Configuration (IPv4 & IPv6, Persisted + Tested)${NC}"
-    print_separator
-
-    read -r -p "Primary DNS: " dns1
-    local dns1_base="${dns1%%%*}"
-    if ! validate_ip "$dns1_base"; then
-        echo -e "${RED}Invalid Primary IP address!${NC}"
-        return 1
-    fi
-
-    read -r -p "Secondary DNS (optional, press Enter to skip): " dns2
-    local new_dns=("$dns1")
-    if [[ -n "$dns2" ]]; then
-        local dns2_base="${dns2%%%*}"
-        if validate_ip "$dns2_base"; then
-            new_dns+=("$dns2")
-        else
-            echo -e "${RED}Invalid Secondary DNS IP; ignoring it.${NC}"
-        fi
-    fi
-
-    local i
-    for i in "${!new_dns[@]}"; do
-        local d="${new_dns[$i]}"
-        if [[ "$d" =~ ^[fF][eE]80: ]] && [[ "$d" != *%* ]] && [[ -n "$NETWORK_INTERFACE" ]]; then
-            new_dns[$i]="${d}%${NETWORK_INTERFACE}"
-            echo -e "${YELLOW}Auto-scoped link-local IPv6 to: ${new_dns[$i]}${NC}"
-        fi
-    done
-
-    echo -e "${YELLOW}Testing reachability before committing...${NC}"
-    local reachable=0 d
-    for d in "${new_dns[@]}"; do
-        if _dns_reachable "$d"; then
-            reachable=1
-            echo -e "  ${GREEN}$d: Reachable${NC}"
-        else
-            echo -e "  ${RED}$d: No response${NC}"
-        fi
-    done
-
-    if [[ "$reachable" -eq 0 ]]; then
-        echo -e "${RED}None of the entered DNS servers responded. Aborting without changing DNS.${NC}"
-        return 1
-    fi
-
-    _apply_dns_servers "${new_dns[@]}"
-
-    if ! _detect_systemd_resolved; then
-        chattr +i /etc/resolv.conf 2>/dev/null || true
-    fi
-
-    DNS_SERVERS=("${new_dns[@]}")
-    save_config
-    echo -e "${GREEN}DNS updated & persisted: ${DNS_SERVERS[*]}${NC}"
-}
-
-# ==============================================================
-# 16) Show Current DNS & Resolver Status
-# ==============================================================
-show_dns() {
-    echo -e "\n${YELLOW}Current DNS & Resolver Status${NC}"
-    print_separator
-    echo -e "${BOLD}/etc/resolv.conf:${NC}"
-    if [[ -f /etc/resolv.conf ]]; then
-        sed 's/^/  /' /etc/resolv.conf
-    else
-        echo -e "  ${RED}Not found${NC}"
-    fi
-
-    print_separator
-    echo -e "${BOLD}DNS Services:${NC}"
-    local svc
-    for svc in systemd-resolved NetworkManager dnsmasq unbound bind9; do
-        if systemctl is-active --quiet "$svc" 2>/dev/null; then
-            echo -e "  $svc: ${GREEN}Active${NC}"
-        elif systemctl is-enabled --quiet "$svc" 2>/dev/null; then
-            echo -e "  $svc: ${YELLOW}Enabled (Inactive)${NC}"
-        else
-            echo -e "  $svc: ${RED}Inactive${NC}"
-        fi
-    done
-
-    if _detect_systemd_resolved && [[ -n "$NETWORK_INTERFACE" ]]; then
-        print_separator
-        echo -e "${BOLD}resolvectl status ($NETWORK_INTERFACE):${NC}"
-        resolvectl status "$NETWORK_INTERFACE" 2>/dev/null
-    fi
-}
-
-# ==============================================================
-# 17) Nameserver Fixer (Quick Reset: 1.1.1.1 & 8.8.8.8)
-# ==============================================================
-nameserver_fixer() {
-    echo -e "\n${YELLOW}Setting DNS to 1.1.1.1 and 8.8.8.8 (persisted)...${NC}"
-    _apply_dns_servers "1.1.1.1" "8.8.8.8"
-    DNS_SERVERS=("1.1.1.1" "8.8.8.8")
-    save_config
-    echo -e "${GREEN}DNS set to 1.1.1.1 & 8.8.8.8. Live DNS: $(_get_live_dns)${NC}"
-}
-
-# ==============================================================
-# 18) Full DNS Reset (systemd-resolved Restart + Flush + Status)
-# ==============================================================
-reset_full_dns() {
-    echo -e "\n${YELLOW}Full DNS Reset via systemd-resolved...${NC}"
-    print_separator
-    if ! systemctl list-unit-files 2>/dev/null | grep -q systemd-resolved; then
-        echo -e "${RED}systemd-resolved is not installed on this system.${NC}"
-        return 1
-    fi
-    rm -f "$RESOLVED_DROPIN"
-    systemctl restart systemd-resolved
-    command -v resolvectl >/dev/null 2>&1 && resolvectl flush-caches 2>/dev/null || true
-    [[ -n "$NETWORK_INTERFACE" ]] && command -v resolvectl >/dev/null 2>&1 && resolvectl revert "$NETWORK_INTERFACE" 2>/dev/null || true
-    command -v resolvectl >/dev/null 2>&1 && resolvectl status 2>/dev/null
-}
-
-# ==============================================================
-# 19) Reset DNS Full (Flush + Restart Resolved & NetworkManager)
-# ==============================================================
-reset_dns_full() {
-    echo -e "\n${YELLOW}Full DNS Reset (Flush + Restart Resolved & NetworkManager)...${NC}"
-    print_separator
-    echo -e "${BOLD}Before:${NC} $(_get_live_dns)"
-
-    rm -f "$RESOLVED_DROPIN"
-
-    if _detect_systemd_resolved; then
-        resolvectl flush-caches 2>/dev/null || true
-        [[ -n "$NETWORK_INTERFACE" ]] && resolvectl revert "$NETWORK_INTERFACE" 2>/dev/null || true
-        systemctl restart systemd-resolved
-    elif systemctl list-unit-files 2>/dev/null | grep -q systemd-resolved; then
-        systemctl restart systemd-resolved 2>/dev/null || true
-    else
-        systemctl restart dnsmasq 2>/dev/null || true
-        systemctl restart nscd 2>/dev/null || true
-    fi
-
-    if systemctl is-active --quiet NetworkManager 2>/dev/null; then
-        echo -e "${YELLOW}Restarting NetworkManager...${NC}"
-        systemctl restart NetworkManager 2>/dev/null || true
-    fi
-
-    sleep 1
-    echo -e "${BOLD}After :${NC} $(_get_live_dns)"
-    echo -e "${GREEN}Full DNS reset complete.${NC}"
-}
-
-# ==============================================================
-# 20, 21, 22) IPv6 Management (Disable / Enable, All Interfaces)
-# ==============================================================
-_ipv6_apply() {
-    local val="$1" # 0 = enable, 1 = disable
-    local ok=1
-    sysctl -w net.ipv6.conf.all.disable_ipv6="$val" >/dev/null 2>&1 || ok=0
-    sysctl -w net.ipv6.conf.default.disable_ipv6="$val" >/dev/null 2>&1 || ok=0
-    sysctl -w net.ipv6.conf.lo.disable_ipv6="$val" >/dev/null 2>&1 || ok=0
-
-    local f
-    for f in /proc/sys/net/ipv6/conf/*/disable_ipv6; do
-        [[ -e "$f" ]] || continue
-        echo "$val" > "$f" 2>/dev/null || ok=0
-    done
-
-    if [[ "$val" == "1" ]]; then
-        local ifpath ifname
-        for ifpath in /sys/class/net/*; do
-            [[ -e "$ifpath" ]] || continue
-            ifname=$(basename "$ifpath")
-            [[ "$ifname" == "lo" ]] && continue
-            ip -6 addr flush dev "$ifname" scope global 2>/dev/null || true
-        done
-    fi
-    [[ "$ok" == "1" ]]
-}
-
-ipv6_disable_full() {
-    echo -e "\n${YELLOW}Disabling IPv6 permanently on all interfaces...${NC}"
-    if [[ -f /etc/sysctl.conf ]]; then
-        sed -i -E '/^[[:space:]]*net\.ipv6\.conf\.(all|default|lo)\.disable_ipv6[[:space:]]*=/d' /etc/sysctl.conf
-    fi
-    if _ipv6_apply 1; then
-        sysctl_persist "98" "ipv6-disable" "net.ipv6.conf.all.disable_ipv6 = 1
-net.ipv6.conf.default.disable_ipv6 = 1
-net.ipv6.conf.lo.disable_ipv6 = 1"
-        echo -e "${GREEN}IPv6 disabled on all interfaces and persisted.${NC}"
-    else
-        echo -e "${RED}One or more IPv6 sysctl writes failed.${NC}"
-    fi
-}
-
-enable_ipv6() {
-    echo -e "\n${YELLOW}Enabling IPv6 permanently on all interfaces...${NC}"
-    print_separator
-
-    sysctl_unpersist "ipv6-disable"
-    touch /etc/sysctl.conf
-    sed -i -E '/^[[:space:]]*net\.ipv6\.conf\.(all|default|lo)\.disable_ipv6[[:space:]]*=/d' /etc/sysctl.conf
-    printf '\nnet.ipv6.conf.all.disable_ipv6 = 0\nnet.ipv6.conf.default.disable_ipv6 = 0\nnet.ipv6.conf.lo.disable_ipv6 = 0\n' >> /etc/sysctl.conf
-
-    _ipv6_apply 0
-    sysctl --system >/dev/null 2>&1
-
-    local live_all live_if
-    live_all=$(sysctl -n net.ipv6.conf.all.disable_ipv6 2>/dev/null)
-    live_if=$(sysctl -n "net.ipv6.conf.${NETWORK_INTERFACE}.disable_ipv6" 2>/dev/null || echo "$live_all")
-    if [[ "$live_all" == "0" && "$live_if" == "0" ]]; then
-        echo -e "${GREEN}IPv6 enabled (all=0, ${NETWORK_INTERFACE}=0) and persisted.${NC}"
-        echo -e "${YELLOW}Restart networking or reboot if SLAAC/DHCPv6 address is needed.${NC}"
-    else
-        echo -e "${RED}IPv6 live check: all=${live_all}, ${NETWORK_INTERFACE}=${live_if}${NC}"
-    fi
-}
-
-manage_ipv6() {
-    while true; do
-        echo -e "\n${YELLOW}IPv6 Management${NC}"
-        echo "1) Disable IPv6 (runtime, optional persist)"
-        echo "2) Enable IPv6 (all interfaces + persist)"
-        echo "3) Back to Main Menu"
-        read -r -p "Choice [1-3]: " c
-        case "$c" in
-            1)
-                _ipv6_apply 1 && echo -e "${GREEN}IPv6 disabled.${NC}" || echo -e "${RED}Failed on some interfaces.${NC}"
-                read -r -p "Persist across reboot? (y/n): " persist
-                if [[ "$persist" =~ ^[Yy]$ ]]; then
-                    ipv6_disable_full
-                fi
-                ;;
-            2) enable_ipv6 ;;
-            3) return 0 ;;
-            *) echo -e "${RED}Invalid option.${NC}" ;;
-        esac
-    done
-}
-
-# ==============================================================
-# 23) Firewall Management (UFW / Firewalld)
-# ==============================================================
-manage_firewall() {
-    while true; do
-        echo -e "\n${YELLOW}Firewall Management${NC}"
-        echo "1) Enable Firewall"
-        echo "2) Disable Firewall"
-        echo "3) Open Port"
-        echo "4) Close Port"
-        echo "5) List Open Ports"
-        echo "6) Back to Main Menu"
-        read -r -p "Choice [1-6]: " fw
-        case "$fw" in
-            1)
-                if command -v ufw >/dev/null 2>&1; then
-                    echo -e "${YELLOW}Ensuring SSH (22/tcp) is allowed before enabling UFW...${NC}"
-                    ufw allow 22/tcp >/dev/null 2>&1 || true
-                    ufw --force enable
-                elif command -v firewall-cmd >/dev/null 2>&1; then
-                    systemctl enable --now firewalld
-                else
-                    echo -e "${RED}No supported firewall (ufw/firewalld) found.${NC}"
-                fi
-                ;;
-            2)
-                if command -v ufw >/dev/null 2>&1; then ufw disable
-                elif command -v firewall-cmd >/dev/null 2>&1; then systemctl disable --now firewalld
-                else echo -e "${RED}No supported firewall found.${NC}"; fi
-                ;;
-            3|4)
-                read -r -p "Port (1-65535): " port
-                if [[ ! "$port" =~ ^[0-9]+$ ]] || (( port < 1 || port > 65535 )); then
-                    echo -e "${RED}Invalid port.${NC}"; continue
-                fi
-                read -r -p "Protocol (tcp/udp) [default: tcp]: " proto
-                proto=${proto:-tcp}
-                if [[ "$proto" != "tcp" && "$proto" != "udp" ]]; then
-                    echo -e "${RED}Protocol must be tcp or udp.${NC}"; continue
-                fi
-                if [[ "$fw" == "3" ]]; then
-                    if command -v ufw >/dev/null 2>&1; then ufw allow "${port}/${proto}"
-                    elif command -v firewall-cmd >/dev/null 2>&1; then firewall-cmd --permanent --add-port="${port}/${proto}" && firewall-cmd --reload; fi
-                else
-                    if command -v ufw >/dev/null 2>&1; then ufw delete allow "${port}/${proto}" 2>/dev/null || ufw deny "${port}/${proto}"
-                    elif command -v firewall-cmd >/dev/null 2>&1; then firewall-cmd --permanent --remove-port="${port}/${proto}" && firewall-cmd --reload; fi
-                fi
-                ;;
-            5)
-                if command -v ufw >/dev/null 2>&1; then ufw status verbose
-                elif command -v firewall-cmd >/dev/null 2>&1; then firewall-cmd --list-all
-                else echo -e "${RED}No supported firewall found.${NC}"; fi
-                ;;
-            6) return 0 ;;
-            *) echo -e "${RED}Invalid option.${NC}" ;;
-        esac
-    done
-}
-
-# ==============================================================
-# 24) Swap Manager (Disk-checked + fallocate/dd safe fallback)
-# ==============================================================
-manage_swap() {
-    while true; do
-        echo -e "\n${YELLOW}Swap Manager${NC}"
-        print_separator
-        free -h
-        print_separator
-        echo "1) Create / Resize Swap File (/swapfile)"
-        echo "2) Remove Swap File"
-        echo "3) Back to Main Menu"
-        read -r -p "Choice [1-3]: " sc
-        case "$sc" in
-            1)
-                local free_mb
-                free_mb=$(df -BM --output=avail / 2>/dev/null | awk 'NR==2 {gsub(/M/,""); print $1}')
-                echo -e "${BLUE}Available disk space on /: ${free_mb:-?} MB${NC}"
-                read -r -p "Swap size in MB [default: 2048]: " sz
-                sz=${sz:-2048}
-                if [[ ! "$sz" =~ ^[0-9]+$ ]] || (( sz < 64 )); then
-                    echo -e "${RED}Invalid size (min 64MB).${NC}"; continue
-                fi
-                if [[ -n "$free_mb" ]] && (( sz + 512 > free_mb )); then
-                    echo -e "${RED}Not enough free space on / (need $((sz + 512))MB including safety margin).${NC}"; continue
-                fi
-
-                local swapfile="/swapfile"
-                if grep -q "^${swapfile}[[:space:]]" /proc/swaps 2>/dev/null; then
-                    swapoff "$swapfile" 2>/dev/null || true
-                fi
-                rm -f "$swapfile"
-
-                echo -e "${YELLOW}Allocating ${sz}MB swap file...${NC}"
-                local created=0
-                if command -v fallocate >/dev/null 2>&1 && fallocate -l "${sz}M" "$swapfile" 2>/dev/null; then
-                    chmod 600 "$swapfile"
-                    if mkswap "$swapfile" >/dev/null 2>&1 && swapon "$swapfile" 2>/dev/null; then
-                        created=1
-                    else
-                        rm -f "$swapfile"
-                    fi
-                fi
-
-                if [[ "$created" -eq 0 ]]; then
-                    echo -e "${YELLOW}Using dd fallback for filesystem compatibility...${NC}"
-                    dd if=/dev/zero of="$swapfile" bs=1M count="$sz" status=progress || { rm -f "$swapfile"; echo -e "${RED}dd failed.${NC}"; continue; }
-                    chmod 600 "$swapfile"
-                    mkswap "$swapfile" >/dev/null && swapon "$swapfile" || { rm -f "$swapfile"; echo -e "${RED}swapon failed.${NC}"; continue; }
-                fi
-
-                if ! grep -qE "^[^#]*${swapfile}[[:space:]]" /etc/fstab 2>/dev/null; then
-                    echo "$swapfile none swap sw 0 0" >> /etc/fstab
-                fi
-                sysctl_persist "90" "swap" "vm.swappiness = 10
-vm.vfs_cache_pressure = 50"
-                echo -e "${GREEN}Swap (${sz}MB) active and persisted in /etc/fstab.${NC}"
-                free -h
-                ;;
-            2)
-                local swapfile="/swapfile"
-                if confirm_action "Remove swap file $swapfile?"; then
-                    grep -q "^${swapfile}[[:space:]]" /proc/swaps 2>/dev/null && swapoff "$swapfile"
-                    sed -i "\|^${swapfile}[[:space:]]|d" /etc/fstab 2>/dev/null || true
-                    rm -f "$swapfile"
-                    sysctl_unpersist "swap"
-                    sysctl --system >/dev/null 2>&1 || true
-                    echo -e "${GREEN}Swap file removed.${NC}"
-                    free -h
-                fi
-                ;;
-            3) return 0 ;;
-            *) echo -e "${RED}Invalid option.${NC}" ;;
-        esac
-    done
-}
-
-# ==============================================================
-# 25) Server Timezone Fixer (Asia/Tehran)
-# ==============================================================
-timezone_fixer() {
-    echo -e "\n${YELLOW}Setting timezone to Asia/Tehran...${NC}"
-    if command -v timedatectl >/dev/null 2>&1; then
-        timedatectl set-timezone Asia/Tehran 2>/dev/null || ln -sf /usr/share/zoneinfo/Asia/Tehran /etc/localtime
-    else
-        ln -sf /usr/share/zoneinfo/Asia/Tehran /etc/localtime
-        echo "Asia/Tehran" > /etc/timezone 2>/dev/null || true
-    fi
-    local tz
-    tz=$(timedatectl show -p Timezone --value 2>/dev/null || cat /etc/timezone 2>/dev/null || date +%Z)
-    echo -e "${GREEN}Timezone set to: ${tz} (Current time: $(date))${NC}"
-}
-
-# ==============================================================
-# 26) System Lock Fixer (Safe Stale dpkg/apt Lock Cleaner)
-# ==============================================================
-system_lock_fixer() {
-    echo -e "\n${YELLOW}Checking dpkg / apt locks...${NC}"
-    if pgrep -xE 'apt|apt-get|dpkg|unattended-upgr' >/dev/null 2>&1; then
-        echo -e "${RED}An active apt/dpkg process is currently running!${NC}"
-        ps -eo pid,comm,etime | grep -E 'apt|dpkg|unattended' | grep -v grep
-        if ! confirm_action "Force-kill active apt/dpkg processes and clear locks?"; then
-            echo -e "${YELLOW}Cancelled.${NC}"
-            return 0
-        fi
-        killall -9 apt apt-get dpkg unattended-upgr 2>/dev/null || true
-        sleep 1
-    fi
-
-    rm -f /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/lib/apt/lists/lock /var/cache/apt/archives/lock
-    dpkg --configure -a
-    apt-get install -f -y 2>/dev/null || true
-    echo -e "${GREEN}Stale locks cleared and dpkg reconfigured.${NC}"
-}
-
-# ==============================================================
-# 27) GitHub Fixer (Picks Fastest Reachable raw.githubusercontent.com IP)
-# ==============================================================
-github_fixer() {
-    echo -e "\n${YELLOW}Finding fastest IP for raw.githubusercontent.com...${NC}"
-    local ips=("185.199.108.133" "185.199.109.133" "185.199.110.133" "185.199.111.133")
-    local best_ip="185.199.108.133" best_ms=99999
-
-    for ip in "${ips[@]}"; do
-        local ms
-        ms=$(ping -c 2 -W 2 "$ip" 2>/dev/null | awk -F'/' '/min\/avg\/max/ {printf "%d", $5}')
-        if [[ -n "$ms" ]] && (( ms < best_ms )); then
-            best_ms=$ms
-            best_ip=$ip
-        fi
-    done
-
-    sed -i '/raw\.githubusercontent\.com/d' /etc/hosts
-    echo "${best_ip} raw.githubusercontent.com" >> /etc/hosts
-    echo -e "${GREEN}Added to /etc/hosts: ${best_ip} raw.githubusercontent.com (latency: ${best_ms}ms)${NC}"
-}
-
-# ==============================================================
-# 28) Install Sub Template (3x-ui gotham-batman, Safe Atomic Download)
-# ==============================================================
-install_sub_template() {
-    echo -e "\n${YELLOW}Installing 3x-ui sub template (gotham-batman)...${NC}"
-    print_separator
-    if ! command -v curl >/dev/null 2>&1; then
-        echo -e "${RED}curl is required.${NC}"
-        return 1
-    fi
-
-    local dest="/etc/3x-ui/sub_templates/gotham-batman"
-    mkdir -p "$dest" || { echo -e "${RED}Could not create $dest${NC}"; return 1; }
-
-    local tmp_file url
-    tmp_file=$(mktemp)
-    url="https://raw.githubusercontent.com/parhampahlevann/sub/main/sub.html?t=$(date +%s)"
-
-    echo -e "${YELLOW}Downloading template...${NC}"
-    if ! curl -fsSL -m 20 -o "$tmp_file" "$url"; then
-        rm -f "$tmp_file"
-        echo -e "${RED}Download failed - check connectivity or URL.${NC}"
-        return 1
-    fi
-
-    if [[ ! -s "$tmp_file" ]] || ! grep -qiE '<html|<!doctype' "$tmp_file"; then
-        rm -f "$tmp_file"
-        echo -e "${RED}Downloaded file is empty or not valid HTML. Existing files untouched.${NC}"
-        return 1
-    fi
-
-    mv "$tmp_file" "${dest}/sub.html"
-    cp "${dest}/sub.html" "${dest}/index.html"
-    chmod 644 "${dest}/sub.html" "${dest}/index.html"
-    ls -la "$dest"
-    echo -e "${GREEN}Template installed successfully at ${dest}${NC}"
-    if [[ ! -d /etc/x-ui && ! -d /usr/local/x-ui ]] && ! command -v x-ui >/dev/null 2>&1; then
-        echo -e "${YELLOW}Note: 3x-ui does not appear to be installed yet.${NC}"
-    fi
-}
-
-# ==============================================================
-# 29) Uninstall HAProxy (Complete Removal)
-# ==============================================================
-uninstall_haproxy_full() {
-    if ! command -v haproxy >/dev/null 2>&1; then
-        echo -e "${YELLOW}HAProxy is not installed on this server.${NC}"
-        return 0
-    fi
-    if ! confirm_action "Uninstall HAProxy completely?"; then return 0; fi
-    systemctl disable --now haproxy 2>/dev/null || true
-    if command -v apt-get >/dev/null 2>&1; then
-        apt-get purge -y haproxy && apt-get autoremove -y
-    elif command -v dnf >/dev/null 2>&1; then
-        dnf remove -y haproxy
-    elif command -v yum >/dev/null 2>&1; then
-        yum remove -y haproxy
-    fi
-    rm -rf /etc/haproxy
-    echo -e "${GREEN}HAProxy completely removed.${NC}"
-}
-
-# ==============================================================
-# 30) Version & Changelog
-# ==============================================================
-show_version_info() {
-    echo -e "\n${YELLOW}${SCRIPT_NAME} v${SCRIPT_VERSION} by ${AUTHOR}${NC}"
-    print_separator
-    echo "Highlights in v11.0:"
-    echo "  - Accurate live status dashboard (real DNS via resolvectl, live qdisc, RAM/Swap, fixed UFW/ICMP/IPv6 detection)"
-    echo "  - RAM-aware tuning for BBR, BBR+fq_codel, UDP Optimizer & CPU Optimizer (no OOM risks)"
-    echo "  - Ordered sysctl.d drop-ins (90-98) to prevent profile override conflicts"
-    echo "  - Binary-search Path MTU discovery & safe block-scoped Netplan/NM MTU persistence"
-    echo "  - Persistent systemd-resolved drop-in for DNS changes"
-    echo "  - Cleaned menu structure with Full Uninstall & Exit as the final two options"
-}
-
-# ==============================================================
-# 31) Reboot System
-# ==============================================================
-system_reboot() {
-    if ! confirm_action "Reboot system now?"; then
-        echo -e "${YELLOW}Cancelled.${NC}"
-        return 0
-    fi
-    save_config
-    echo -e "${RED}Rebooting in 3 seconds...${NC}"
-    sleep 3
-    reboot
-}
-
-# ==============================================================
-# 32) FULL UNINSTALL (Removes Everything Managed by This Script)
-# ==============================================================
-full_uninstall() {
-    echo -e "\n${RED}${BOLD}=== FULL UNINSTALL ===${NC}"
-    echo "This will revert all changes made by this script:"
-    echo "  - All netopt sysctl.d profiles (BBR, fq_codel, UDP, TCP Noise, TFO, TCP MUX, CPU, Swap)"
-    echo "  - IPv6 re-enabled & persisted"
-    echo "  - MTU reset to 1500 + removal of MTU @reboot cron / systemd service"
-    echo "  - DNS drop-in removed & resolvers reset"
-    echo "  - NIC offload service (netopt-cpu.service), qdisc, txqueuelen & irqbalance reset"
-    echo "  - limits.conf netopt entries & /etc/hosts GitHub entry removed"
-    echo "  - Optional: remove /swapfile, HAProxy, timezone reset, and script logs/config"
-    if ! confirm_action "Proceed with FULL UNINSTALL?"; then return 0; fi
-
-    # 1. Sysctl & BBR
-    sysctl_unpersist_all
-    sysctl -w net.ipv4.tcp_congestion_control=cubic >/dev/null 2>&1 || true
-    sysctl -w net.core.default_qdisc=fq_codel >/dev/null 2>&1 || true
-    sed -i '/# netopt soft nofile - start/,/# netopt soft nofile - end/d' /etc/security/limits.conf 2>/dev/null || true
-
-    # 2. IPv6
-    if [[ -f /etc/sysctl.conf ]]; then
-        sed -i -E '/^[[:space:]]*net\.ipv6\.conf\.(all|default|lo)\.disable_ipv6[[:space:]]*=/d' /etc/sysctl.conf
-    fi
-    _ipv6_apply 0
-
-    # 3. MTU & cron/systemd
-    if [[ -n "$NETWORK_INTERFACE" ]]; then
-        _remove_mtu_cron_and_service "$NETWORK_INTERFACE"
-        _remove_mtu_cron_and_service "eth0"
-        ip link set dev "$NETWORK_INTERFACE" mtu 1500 2>/dev/null || true
-        tc qdisc replace dev "$NETWORK_INTERFACE" root fq_codel 2>/dev/null || true
-        ethtool -K "$NETWORK_INTERFACE" gro on gso on tso on 2>/dev/null || true
-        ip link set dev "$NETWORK_INTERFACE" txqueuelen 1000 2>/dev/null || true
-    fi
-
-    # 4. CPU optimizer service & irqbalance
-    systemctl disable --now netopt-cpu.service 2>/dev/null || true
-    rm -f /etc/systemd/system/netopt-cpu.service /usr/local/sbin/netopt-cpu-nic.sh
-    systemctl disable --now irqbalance 2>/dev/null || true
-    systemctl daemon-reload 2>/dev/null || true
-
-    # 5. DNS
-    rm -f "$RESOLVED_DROPIN"
-    if _detect_systemd_resolved; then
-        [[ -n "$NETWORK_INTERFACE" ]] && resolvectl revert "$NETWORK_INTERFACE" 2>/dev/null || true
-        systemctl restart systemd-resolved 2>/dev/null || true
-    else
-        chattr -i /etc/resolv.conf 2>/dev/null || true
-    fi
-
-    # 6. Hosts
-    sed -i '/raw\.githubusercontent\.com/d' /etc/hosts 2>/dev/null || true
-
-    # 7. Optional Swap removal
-    if [[ -f /swapfile ]]; then
-        read -r -p "Also remove /swapfile? (y/n): " rm_sw
-        if [[ "$rm_sw" =~ ^[Yy]$ ]]; then
-            swapoff /swapfile 2>/dev/null || true
-            sed -i '\|^/swapfile[[:space:]]|d' /etc/fstab 2>/dev/null || true
-            rm -f /swapfile
-        fi
-    fi
-
-    # 8. Optional HAProxy removal
-    if command -v haproxy >/dev/null 2>&1; then
-        read -r -p "Also uninstall HAProxy? (y/n): " rm_hap
-        [[ "$rm_hap" =~ ^[Yy]$ ]] && uninstall_haproxy_full
-    fi
-
-    # 9. Optional Timezone revert
-    read -r -p "Also revert timezone to UTC? (y/n): " tz
-    [[ "$tz" =~ ^[Yy]$ ]] && timedatectl set-timezone UTC 2>/dev/null || true
-
-    # 10. Optional logs/config wipe
-    read -r -p "Also delete script config & log files? (y/n): " wipe
-    if [[ "$wipe" =~ ^[Yy]$ ]]; then
-        rm -rf "$CONFIG_FILE" "$LOG_FILE" /etc/tcp_mux.conf /var/backups/network_optimizer
-    fi
-
-    sysctl --system >/dev/null 2>&1 || true
-    echo -e "${GREEN}Full uninstall completed. A reboot is recommended to confirm a clean state.${NC}"
-}
-
-# ==============================================================
-# Main Menu (Ordered 1-33 | 32 = Full Uninstall, 33 = Exit)
-# ==============================================================
 show_menu() {
-    detect_distro
-    detect_interface
     load_config
-
+    detect_distro
     while true; do
         show_header
-        echo -e "${CYAN}${BOLD}[ TCP / UDP & Congestion Optimization ]${NC}"
-        echo "  1) Install BBR Optimization (BBR + fq, RAM-aware)"
-        echo "  2) BBR + fq_codel (High-Throughput / Anti-Bufferbloat)"
-        echo "  3) Uninstall BBR (Restore cubic & clean configs)"
-        echo "  4) UDP Packet-Loss / Drop Optimizer (RAM-aware)"
-        echo "  5) TCP Noise Fixer (Reordering / Jitter / RACK-TLP)"
-        echo "  6) TCP Fast Open (Enable Mode 3, Persisted)"
-        echo "  7) TCP MUX Configuration (Enhanced + Low-Latency)"
-        echo "  8) CPU & Network Optimizer Suite"
-        echo
-        echo -e "${CYAN}${BOLD}[ MTU & Network Diagnostics ]${NC}"
-        echo "  9) Configure Custom MTU"
-        echo " 10) Find Best Path MTU (Binary PMTU Discovery)"
-        echo " 11) Ping MTU Size Test (DF Probe)"
-        echo " 12) Hetzner MTU Fixer (Reset MTU to 1500)"
-        echo " 13) Set MTU 1476 (Persist via @reboot Cron)"
-        echo " 14) Network Speed & Latency Test"
-        echo
-        echo -e "${CYAN}${BOLD}[ DNS Management ]${NC}"
-        echo " 15) Configure DNS (IPv4 & IPv6 + Reachability Check)"
-        echo " 16) Show Current DNS & Resolver Status"
-        echo " 17) Nameserver Fixer (Quick Reset: 1.1.1.1 & 8.8.8.8)"
-        echo " 18) Full DNS Reset (systemd-resolved Restart & Flush)"
-        echo " 19) Reset DNS Full (Flush + Restart Resolved & NetworkManager)"
-        echo
-        echo -e "${CYAN}${BOLD}[ IPv6 & Firewall ]${NC}"
-        echo " 20) Manage IPv6 (Interactive Menu)"
-        echo " 21) Disable IPv6 Permanently (All Interfaces)"
-        echo " 22) Enable IPv6 Permanently (All Interfaces)"
-        echo " 23) Firewall Management (UFW / Firewalld)"
-        echo
-        echo -e "${CYAN}${BOLD}[ System, Swap & Utilities ]${NC}"
-        echo " 24) Swap Manager (Create / Resize / Remove)"
-        echo " 25) Server Timezone Fixer (Asia/Tehran)"
-        echo " 26) System Lock Fixer (Clear Stale dpkg/apt Locks)"
-        echo " 27) GitHub Fixer (Fastest raw.githubusercontent.com IP)"
-        echo " 28) Install Sub Template (3x-ui gotham-batman)"
-        echo " 29) Uninstall HAProxy (Complete Removal)"
-        echo " 30) Check Version & Changelog"
-        echo " 31) Reboot System"
-        echo
-        echo -e "${RED}${BOLD}[ Uninstall & Exit ]${NC}"
-        echo -e " 32) ${RED}FULL UNINSTALL (Remove All Changes & Restore Defaults)${NC}"
-        echo -e " 33) ${BOLD}Exit${NC}"
-        echo
-
-        read -r -p "Enter your choice [1-33]: " choice
-        local skip_pause=0
-        case "$choice" in
+        echo -e "${BOLD}Main Menu:${NC}"
+        echo " 1) Install BBR Optimization (stable TCP profile)"
+        echo " 2) Configure MTU"
+        echo " 3) Configure DNS (IPv4 & IPv6)"
+        echo " 4) Firewall Management"
+        echo " 5) CPU Optimizer (Full server optimization)"
+        echo " 6) Manage IPv6"
+        echo " 7) Ping MTU Size Test"
+        echo " 8) Show Current DNS"
+        echo " 9) Network Speed Test"
+        echo "10) Check for Updates"
+        echo "11) TCP MUX Configuration (Enhanced)"
+        echo "12) Reboot System"
+        echo "13) Find Best MTU Size"
+        echo "14) GitHub Fixer (add raw.githubusercontent.com)"
+        echo "15) Uninstall HAProxy (complete removal)"
+        echo "16) Server Timezone Fixer (set to Asia/Tehran)"
+        echo "17) BBR + fq_codel (alternate high-throughput profile)"
+        echo "18) Nameserver Fixer (quick reset: 1.1.1.1 & 8.8.8.8)"
+        echo "19) Uninstall BBR"
+        echo "20) IPv6 Fixer (disable IPv6 permanently)"
+        echo "21) System Lock Fixer (clear stuck dpkg/apt locks)"
+        echo "22) UDP Packet-Loss / Drop Optimizer"
+        echo "23) TCP Noise Fixer (reordering/jitter tolerance)"
+        echo "24) Hetzner MTU Fixer (reset eth0 MTU to 1500)"
+        echo "25) Full DNS Reset (systemd-resolved restart+flush+status)"
+        echo "26) FULL UNINSTALL (remove every change, restore original state)"
+        echo "27) Enable IPv6 (re-enable + persist in /etc/sysctl.conf)"
+        echo "28) TCP Fast Open (enable mode 3, persisted)"
+        echo "29) Reset DNS (Full flush + restart, incl. NetworkManager)"
+        echo "30) Swap Manager (create/resize/remove swap)"
+        echo "31) Install Sub Template (3x-ui gotham-batman)"
+        echo "32) Set MTU 1476 (persist via @reboot cron)"
+        echo "33) Exit"
+        read -p "Enter your choice [1-33]: " choice
+        choice="${choice// /}"
+        case $choice in
             1)  install_bbr ;;
-            2)  bbr_fq_codel ;;
-            3)  uninstall_bbr ;;
-            4)  udp_optimizer ;;
-            5)  tcp_noise_fixer ;;
-            6)  tcp_fastopen_enable ;;
-            7)  configure_tcp_mux ;;
-            8)  cpu_optimizer; skip_pause=1 ;;
-            9)
-                echo -e "Current MTU: ${CURRENT_MTU}"
-                read -r -p "Enter new MTU (576-9000): " m
-                [[ "$m" =~ ^[0-9]+$ ]] && configure_mtu "$m" || echo -e "${RED}Invalid MTU.${NC}"
-                ;;
-            10) find_best_mtu ;;
-            11) ping_mtu ;;
-            12) hetzner_mtu_fixer ;;
-            13) set_mtu_1476 ;;
-            14) speed_test ;;
-            15) configure_dns ;;
-            16) show_dns ;;
-            17) nameserver_fixer ;;
-            18) reset_full_dns ;;
-            19) reset_dns_full ;;
-            20) manage_ipv6; skip_pause=1 ;;
-            21) ipv6_disable_full ;;
-            22) enable_ipv6 ;;
-            23) manage_firewall; skip_pause=1 ;;
-            24) manage_swap; skip_pause=1 ;;
-            25) timezone_fixer ;;
-            26) system_lock_fixer ;;
-            27) github_fixer ;;
-            28) install_sub_template ;;
-            29) uninstall_haproxy_full ;;
-            30) show_version_info ;;
-            31) system_reboot ;;
-            32) full_uninstall ;;
+            2)  echo -e "Current MTU: $CURRENT_MTU"; read -p "New MTU (576-9000): " m; [[ "$m" =~ ^[0-9]+$ ]] && configure_mtu "$m" || echo -e "${RED}Invalid MTU.${NC}" ;;
+            3)  configure_dns ;;
+            4)  manage_firewall ;;
+            5)  cpu_optimizer; continue ;;
+            6)  manage_ipv6 ;;
+            7)  ping_mtu ;;
+            8)  show_dns ;;
+            9)  speed_test ;;
+            10) self_update ;;
+            11) configure_tcp_mux ;;
+            12) system_reboot ;;
+            13) find_best_mtu ;;
+            14) github_fixer ;;
+            15) uninstall_haproxy_full ;;
+            16) timezone_fixer ;;
+            17) bbr_fq_codel ;;
+            18) nameserver_fixer ;;
+            19) uninstall_bbr ;;
+            20) ipv6_disable_full ;;
+            21) system_lock_fixer ;;
+            22) udp_optimizer ;;
+            23) tcp_noise_fixer ;;
+            24) hetzner_mtu_fixer ;;
+            25) reset_full_dns ;;
+            26) full_uninstall ;;
+            27) enable_ipv6 ;;
+            28) tcp_fastopen_enable ;;
+            29) reset_dns_full ;;
+            30) manage_swap ;;
+            31) install_sub_template ;;
+            32) set_mtu_1476 ;;
             33) echo -e "${GREEN}Bye!${NC}"; exit 0 ;;
-            *)  echo -e "${RED}Invalid option! Choose 1-33.${NC}" ;;
+            *)  echo -e "${RED}Invalid option!${NC}" ;;
         esac
-
-        if [[ "$skip_pause" -eq 0 ]]; then
-            echo
-            read -r -p "Press [Enter] to continue..."
-        fi
+        read -p "Press [Enter] to continue..."
     done
 }
 
 check_root
 check_requirements
+init_runtime
 show_menu
