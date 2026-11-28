@@ -308,7 +308,7 @@ validate_ip() {
         for p in "${parts[@]}"; do
             [[ -z "$p" ]] && continue
             [[ "${#p}" -gt 4 ]] && return 1
-            ((count++))
+            count=$((count + 1))
         done
         if [[ "$ip" == *::* ]]; then
             (( count <= 7 )) && return 0
@@ -419,14 +419,23 @@ configure_mtu() {
             backup_f="$f.backup.$(date +%Y%m%d_%H%M%S)"
             cp "$f" "$backup_f"
             if grep -qE "^[[:space:]]*${NETWORK_INTERFACE}:" "$f"; then
-                local indent
-                indent=$(awk -v iface="${NETWORK_INTERFACE}:" '
+                local iface_indent indent iface_len
+                iface_indent=$(awk -v iface="${NETWORK_INTERFACE}:" '
                     $0 ~ "^[[:space:]]*"iface {
                         match($0, /^[[:space:]]*/);
-                        print substr($0, 1, RLENGTH) "  ";
+                        print substr($0, 1, RLENGTH);
                         exit
                     }' "$f")
-                awk -v iface="${NETWORK_INTERFACE}:" -v mtu="$new_mtu" -v ind="$indent" '
+                indent="${iface_indent}  "
+                iface_len=${#iface_indent}
+                # NOTE: the end-of-block check compares each subsequent line's
+                # indentation to this interface's own indentation (iface_len),
+                # not to column 0. A plain "^[^[:space:]]" column-0 check would
+                # treat a sibling interface (e.g. the next device, which is
+                # still indented under "ethernets:") as still being inside
+                # this interface's block, and the mtu line would end up
+                # nested under the WRONG interface (or its last list item).
+                awk -v iface="${NETWORK_INTERFACE}:" -v mtu="$new_mtu" -v ind="$indent" -v ilen="$iface_len" '
                     BEGIN { in_if=0; done_mtu=0 }
                     $0 ~ "^[[:space:]]*"iface {
                         in_if=1; done_mtu=0; print; next
@@ -434,9 +443,13 @@ configure_mtu() {
                     in_if && /^[[:space:]]*mtu:/ {
                         print ind "mtu: " mtu; done_mtu=1; next
                     }
-                    in_if && /^[^[:space:]]/ {
-                        if (!done_mtu) print ind "mtu: " mtu;
-                        in_if=0
+                    in_if {
+                        match($0, /^[[:space:]]*/)
+                        cur_indent = RLENGTH
+                        if (cur_indent < length($0) && cur_indent <= ilen) {
+                            if (!done_mtu) print ind "mtu: " mtu
+                            in_if=0
+                        }
                     }
                     { print }
                     END { if (in_if && !done_mtu) print ind "mtu: " mtu }
@@ -453,18 +466,45 @@ configure_mtu() {
 
     if [ "$config_applied" = false ] && command -v nmcli >/dev/null 2>&1 && \
        (systemctl is-active --quiet NetworkManager 2>/dev/null || pgrep -x NetworkManager >/dev/null); then
-        local con_name
+        local con_name con_type mtu_prop
         con_name=$(nmcli -t -f GENERAL.CONNECTION dev show "$NETWORK_INTERFACE" 2>/dev/null | cut -d: -f2-)
         if [[ -n "$con_name" && "$con_name" != "--" ]]; then
-            nmcli con mod "$con_name" 802-3-ethernet.mtu "$new_mtu" 2>/dev/null || true
+            # The MTU property key is connection-type specific in NetworkManager;
+            # hard-coding 802-3-ethernet.mtu silently no-ops on Wi-Fi links.
+            con_type=$(nmcli -t -f connection.type con show "$con_name" 2>/dev/null | cut -d: -f2-)
+            case "$con_type" in
+                802-11-wireless) mtu_prop="802-11-wireless.mtu" ;;
+                *) mtu_prop="802-3-ethernet.mtu" ;;
+            esac
+            nmcli con mod "$con_name" "$mtu_prop" "$new_mtu" 2>/dev/null || true
             nmcli con up "$con_name" >/dev/null 2>&1 && config_applied=true
         fi
     fi
 
     if [ "$config_applied" = false ] && [[ -f /etc/network/interfaces ]]; then
         cp /etc/network/interfaces "/etc/network/interfaces.backup.$(date +%Y%m%d_%H%M%S)"
-        if grep -qE "^[[:space:]]*mtu[[:space:]]+" /etc/network/interfaces; then
-            sed -i -E "s/^[[:space:]]*mtu[[:space:]]+.*/    mtu $new_mtu/" /etc/network/interfaces
+        # Scope the existing-mtu-line check (and any replacement) to THIS
+        # interface's own stanza. The previous version searched/replaced
+        # "mtu" lines anywhere in the file, so if a different interface
+        # already had an mtu line, this would silently rewrite that other
+        # interface's MTU instead of the one the user asked for.
+        local iface_block has_mtu_in_scope=0
+        iface_block=$(awk -v iface="$NETWORK_INTERFACE" '
+            $0 ~ "^[[:space:]]*iface[[:space:]]+"iface"[[:space:]]+inet" { in_if=1; next }
+            in_if && /^[[:space:]]*(auto|allow-|iface|mapping|source)[[:space:]]/ { in_if=0 }
+            in_if { print }
+        ' /etc/network/interfaces)
+        if [[ -n "$iface_block" ]] && echo "$iface_block" | grep -qE "^[[:space:]]*mtu[[:space:]]+"; then
+            has_mtu_in_scope=1
+        fi
+        if [ "$has_mtu_in_scope" -eq 1 ]; then
+            awk -v iface="$NETWORK_INTERFACE" -v mtu="$new_mtu" '
+                $0 ~ "^[[:space:]]*iface[[:space:]]+"iface"[[:space:]]+inet" { in_if=1; print; next }
+                in_if && /^[[:space:]]*(auto|allow-|iface|mapping|source)[[:space:]]/ { in_if=0 }
+                in_if && /^[[:space:]]*mtu[[:space:]]+/ { print "    mtu " mtu; next }
+                { print }
+            ' /etc/network/interfaces > /etc/network/interfaces.tmp && \
+                mv /etc/network/interfaces.tmp /etc/network/interfaces
         else
             sed -i "/iface $NETWORK_INTERFACE inet/a\    mtu $new_mtu" /etc/network/interfaces
         fi
@@ -1046,7 +1086,7 @@ retry_interval = 3
 nodelay = true
 mux_version = 1
 mux_framesize = 32768
-mux_recievebuffer = 4194304
+mux_receivebuffer = 4194304
 mux_streambuffer = 65536
 heartbeat = 40
 channel_size = 2048
@@ -1546,13 +1586,18 @@ EOT
 }
 
 _get_tcp_retrans() {
-    awk '
+    local val
+    val=$(awk '
         /^Tcp:/ && !hdr {
             for (i=1; i<=NF; i++) if ($i == "RetransSegs") col=i
             hdr=1; next
         }
         /^Tcp:/ && hdr && col { print $col; exit }
-    ' /proc/net/snmp 2>/dev/null || echo 0
+    ' /proc/net/snmp 2>/dev/null)
+    # awk exits 0 (success) even when the RetransSegs column isn't found and
+    # nothing gets printed, so "|| echo 0" alone never fires for that case;
+    # fall back explicitly whenever the value isn't a plain integer.
+    [[ "$val" =~ ^[0-9]+$ ]] && echo "$val" || echo 0
 }
 
 _tcpmss_set_temp_v4() {
@@ -2845,7 +2890,14 @@ show_menu() {
         choice="${choice// /}"
         case $choice in
             1)  install_bbr ;;
-            2)  echo -e "Current MTU: $CURRENT_MTU"; read -p "New MTU (576-9000): " m; [[ "$m" =~ ^[0-9]+$ ]] && configure_mtu "$m" || echo -e "${RED}Invalid MTU.${NC}" ;;
+            2)  echo -e "Current MTU: $CURRENT_MTU"
+                read -p "New MTU (576-9000): " m
+                if [[ "$m" =~ ^[0-9]+$ ]]; then
+                    configure_mtu "$m"
+                else
+                    echo -e "${RED}Invalid MTU.${NC}"
+                fi
+                ;;
             3)  configure_dns ;;
             4)  manage_firewall ;;
             5)  cpu_optimizer; continue ;;
