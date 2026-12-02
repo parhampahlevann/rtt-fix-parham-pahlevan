@@ -2,12 +2,12 @@
 
 # =========================================================
 # Ultimate Network Optimizer
-# Version 10.5 - Added TCPMSS auto-benchmark & tcpdump live verifier
+# Version 10.6 - Added "BBR Full" standalone WaterWall-tuned BBR profile
 # Author: Parham Pahlevan
 # =========================================================
 
 SCRIPT_NAME="Ultimate Network Optimizer"
-SCRIPT_VERSION="10.5"
+SCRIPT_VERSION="10.6"
 AUTHOR="Parham Pahlevan"
 CONFIG_FILE="/etc/network_optimizer.conf"
 LOG_FILE="/var/log/network_optimizer.log"
@@ -20,6 +20,12 @@ TCPMSS_CHAIN="NETOPT_TCPMSS"
 TCPMSS_CONF="/etc/network_optimizer_tcpmss.conf"
 TCPMSS_SCRIPT="/usr/local/sbin/netopt-tcpmss.sh"
 TCPMSS_SERVICE="/etc/systemd/system/netopt-tcpmss.service"
+
+# BBR Full (WaterWall) standalone profile - its own dedicated files, never
+# the shared ${NETOPT_TAG}-*.conf naming, so it stays independent of the
+# other BBR/qdisc profiles below.
+WATERWALL_SYSCTL_CONF="/etc/sysctl.d/99-waterwall.conf"
+WATERWALL_MODULES_CONF="/etc/modules-load.d/waterwall-bbr.conf"
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -197,6 +203,13 @@ sysctl_unpersist() {
 sysctl_unpersist_all() {
     rm -f "${SYSCTL_D_DIR}/${NETOPT_TAG}-"*.conf
     sysctl --system >/dev/null 2>&1
+}
+
+# Removes the BBR Full (WaterWall) standalone profile's files. Called by
+# every other BBR/qdisc profile below before it applies its own settings,
+# so switching away from BBR Full always cleans it up - and vice versa.
+_waterwall_unpersist() {
+    rm -f "$WATERWALL_SYSCTL_CONF" "$WATERWALL_MODULES_CONF"
 }
 
 _fq_vip_cleanup_aux() {
@@ -770,6 +783,7 @@ install_bbr() {
 
     sysctl_unpersist "fqcodel"
     sysctl_unpersist "fqvip"
+    _waterwall_unpersist
 
     local content
     content=$(cat <<'EOT'
@@ -824,6 +838,7 @@ uninstall_bbr() {
     sysctl_unpersist "fqcodel"
     sysctl_unpersist "fqvip"
     _fq_vip_cleanup_aux
+    _waterwall_unpersist
 
     local backup
     backup=$(ls -1t /etc/sysctl.conf.backup.* 2>/dev/null | head -n1)
@@ -933,6 +948,8 @@ EOT
 
 self_update() {
     echo -e "${YELLOW}Local version: $SCRIPT_VERSION${NC}"
+    echo -e "${YELLOW}10.6: Added 'BBR Full' - a standalone WaterWall-tuned BBR profile that${NC}"
+    echo -e "${YELLOW}applies ONLY its own fixed sysctl values (no merging with other profiles).${NC}"
     echo -e "${YELLOW}10.5: Added auto-benchmark for fastest/most stable TCPMSS (PMTU + speed +${NC}"
     echo -e "${YELLOW}retransmits + jitter) and live tcpdump SYN MSS verification tool.${NC}"
 }
@@ -1229,6 +1246,7 @@ bbr_fq_codel() {
 
     sysctl_unpersist "bbr"
     sysctl_unpersist "fqvip"
+    _waterwall_unpersist
 
     local total_mb conntrack_max conntrack_hash tcp_mem_vals
     total_mb=$(awk '/^MemTotal:/ {printf "%d", $2/1024; exit}' /proc/meminfo 2>/dev/null)
@@ -1308,6 +1326,7 @@ fq_vip() {
 
     sysctl_unpersist "bbr"
     sysctl_unpersist "fqcodel"
+    _waterwall_unpersist
 
     mkdir -p /etc/modules-load.d /etc/modprobe.d /etc/tmpfiles.d
     cat > "/etc/modules-load.d/${NETOPT_TAG}-fqvip.conf" <<EOT
@@ -1384,6 +1403,84 @@ EOT
     echo "  nf_conntrack_expect_max = ${ct_exp:-n/a}"
     echo "  nf_conntrack hashsize   = ${ct_hash:-n/a}"
     echo "  fs.file-max             = ${fmax:-n/a}"
+}
+
+# ========== BBR Full (WaterWall fixed profile - exact values only) ==========
+# This profile is intentionally standalone: it writes ONLY the sysctl values
+# below (no merging with install_bbr/bbr_fq_codel/fq_vip), and those other
+# profiles remove this one's files if the user switches to them instead.
+bbr_full() {
+    echo -e "${YELLOW}Applying BBR Full (WaterWall speed-tuning profile)...${NC}"
+    echo -e "${BLUE}This writes ONLY the fixed values below to $WATERWALL_SYSCTL_CONF -${NC}"
+    echo -e "${BLUE}it does not merge with any other BBR/qdisc profile in this script.${NC}"
+    print_separator
+
+    modprobe tcp_bbr 2>/dev/null
+    if ! sysctl net.ipv4.tcp_available_congestion_control 2>/dev/null | grep -qw bbr; then
+        echo -e "${RED}This kernel doesn't support BBR (tcp_bbr module unavailable). Aborting.${NC}"
+        return 1
+    fi
+
+    # Standalone profile: clear every other BBR/qdisc profile this script can
+    # apply so these are the only congestion-control sysctls left in effect.
+    sysctl_unpersist "bbr"
+    sysctl_unpersist "fqcodel"
+    sysctl_unpersist "fqvip"
+    _fq_vip_cleanup_aux
+
+    mkdir -p "$(dirname "$WATERWALL_MODULES_CONF")"
+    echo "tcp_bbr" > "$WATERWALL_MODULES_CONF"
+
+    mkdir -p "$(dirname "$WATERWALL_SYSCTL_CONF")"
+    cat > "$WATERWALL_SYSCTL_CONF" <<'EOF'
+# ---- WaterWall speed tuning ----
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+# big buffers for high-latency Iran <-> Kharej links
+net.core.rmem_max = 67108864
+net.core.wmem_max = 67108864
+net.core.rmem_default = 1048576
+net.core.wmem_default = 1048576
+net.ipv4.tcp_rmem = 4096 1048576 67108864
+net.ipv4.tcp_wmem = 4096 1048576 67108864
+net.ipv4.udp_rmem_min = 16384
+net.ipv4.udp_wmem_min = 16384
+net.core.netdev_max_backlog = 65536
+# fixes stalls caused by broken PMTU / MTU black holes on the route
+net.ipv4.tcp_mtu_probing = 1
+# do not drop speed after short idle periods
+net.ipv4.tcp_slow_start_after_idle = 0
+net.ipv4.tcp_notsent_lowat = 131072
+net.ipv4.tcp_fastopen = 3
+net.ipv4.tcp_window_scaling = 1
+net.ipv4.tcp_sack = 1
+# many concurrent connections
+net.core.somaxconn = 65535
+net.ipv4.tcp_max_syn_backlog = 65535
+net.ipv4.ip_local_port_range = 10240 65000
+net.ipv4.tcp_fin_timeout = 15
+net.ipv4.tcp_tw_reuse = 1
+net.ipv4.tcp_keepalive_time = 300
+net.ipv4.tcp_keepalive_intvl = 30
+net.ipv4.tcp_keepalive_probes = 5
+fs.file-max = 2097152
+EOF
+
+    if ! sysctl --system >/dev/null 2>&1; then
+        echo -e "${YELLOW}Warning: 'sysctl --system' reported errors - see output above.${NC}"
+    fi
+    command -v tc >/dev/null 2>&1 && tc qdisc replace dev "$NETWORK_INTERFACE" root fq 2>/dev/null
+
+    local cc qd
+    cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)
+    qd=$(sysctl -n net.core.default_qdisc 2>/dev/null)
+    if [[ "$cc" == "bbr" ]]; then
+        echo -e "${GREEN}BBR Full active now. congestion_control=$cc  default_qdisc=$qd${NC}"
+    else
+        echo -e "${YELLOW}Sysctl written but congestion_control currently reports: $cc${NC}"
+    fi
+    echo -e "${GREEN}Persisted sysctl file: $WATERWALL_SYSCTL_CONF${NC}"
+    echo -e "${GREEN}Persisted module autoload: $WATERWALL_MODULES_CONF${NC}"
 }
 
 # ========== TCPMSS Clamping Optimizer (10.5: Auto-Benchmark + tcpdump Verifier) ==========
@@ -2555,6 +2652,7 @@ full_uninstall() {
     echo -e "${RED}${BOLD}=== FULL UNINSTALL ===${NC}"
     echo "This attempts to undo every change this script can make:"
     echo "  - MTU, DNS, IPv6, BBR/fq-VIP/UDP/TCP-noise/TCP-FastOpen/CPU-optimizer sysctl tuning"
+    echo "  - BBR Full (WaterWall) standalone profile sysctl & module-autoload files"
     echo "  - TCPMSS Clamping iptables/ip6tables rules & systemd persistence"
     echo "  - HAProxy (full package purge, if installed)"
     echo "  - the GitHub-fixer /etc/hosts entry"
@@ -2565,6 +2663,7 @@ full_uninstall() {
 
     sysctl_unpersist_all
     _fq_vip_cleanup_aux
+    _waterwall_unpersist
     _tcpmss_cleanup
     _clean_sysctl_conf_ipv6
     _ipv6_apply 0
@@ -2885,8 +2984,9 @@ show_menu() {
         echo "32) Set MTU 1476 (persist via @reboot cron)"
         echo "33) fq VIP"
         echo "34) TCPMSS Clamping Optimizer (1240 / Auto-Benchmark / tcpdump)"
-        echo "35) Exit"
-        read -p "Enter your choice [1-35]: " choice
+        echo "35) BBR Full (WaterWall fixed profile - exact values only)"
+        echo "36) Exit"
+        read -p "Enter your choice [1-36]: " choice
         choice="${choice// /}"
         case $choice in
             1)  install_bbr ;;
@@ -2930,7 +3030,8 @@ show_menu() {
             32) set_mtu_1476 ;;
             33) fq_vip ;;
             34) configure_tcpmss; continue ;;
-            35) echo -e "${GREEN}Bye!${NC}"; exit 0 ;;
+            35) bbr_full ;;
+            36) echo -e "${GREEN}Bye!${NC}"; exit 0 ;;
             *)  echo -e "${RED}Invalid option!${NC}" ;;
         esac
         read -p "Press [Enter] to continue..."
